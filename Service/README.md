@@ -61,6 +61,15 @@ curl.exe -sS http://localhost:9000/v1/health/ready
 
 Open `http://localhost:9000/`; Shennong redirects to `http://localhost:9000/ui/`. The integrated interface supports text, vector, and hybrid queries, 20-result previous/next pages through all matching results, a horizontally resizable split document preview on desktop, sanitized Markdown rendering, and best-effort URL framing. On mobile, the results and document are mutually collapsible full-screen panels; edge controls switch between them, while closing the document returns to results permanently. Markdown parsing uses pinned Marked, DOMPurify, KaTeX, and Mermaid browser scripts. KaTeX renders `$...$`, `$$...$$`, `\\(...\\)`, and `\\[...\\]`; fenced `mermaid` blocks render as diagrams. If a rendering script is unavailable, its content safely falls back to text or a code block.
 
+Browser search-engine templates can use `http://localhost:9000/ui/?q=%s`
+(replace the origin with your deployment). A nonblank `q` fills the search box
+and submits a text search automatically; the portal makes the existing JSON
+POST to `/v1/search`. Missing or whitespace-only queries keep the normal landing
+page without sending a search request.
+
+Run the URL-search regression tests from the repository root with
+`node --test Test\web\search-url.test.mjs`.
+
 ## Command-Line Search
 
 ```powershell

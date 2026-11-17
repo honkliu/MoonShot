@@ -93,3 +93,9 @@ const stopResize=event=>{if(event.pointerId===resizePointer){resizePointer=null;
 window.addEventListener('pointerup',stopResize);
 window.addEventListener('pointercancel',stopResize);
 resizer.addEventListener('keydown',event=>{if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();resizePreview(preview.offsetWidth+(event.key==='ArrowLeft'?20:-20))}});
+
+const initialQuery=new URLSearchParams(location.search).get('q');
+if(initialQuery?.trim()){
+  queryInput.value=initialQuery;
+  form.requestSubmit();
+}
