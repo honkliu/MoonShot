@@ -137,6 +137,15 @@ target_include_directories(MoonShot INTERFACE
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/moonshot>
 )
 
+if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
+    option(MOONSHOT_BUILD_EXTENSIONS "Build MoonShot memory extensions" ON)
+else()
+    option(MOONSHOT_BUILD_EXTENSIONS "Build MoonShot memory extensions" OFF)
+endif()
+if(MOONSHOT_BUILD_EXTENSIONS)
+    add_subdirectory(Extension)
+endif()
+
 # -------------------------------------------------------------------------
 # Examples (always built when this is the top-level project)
 # -------------------------------------------------------------------------

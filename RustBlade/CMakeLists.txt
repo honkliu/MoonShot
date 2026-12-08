@@ -72,6 +72,9 @@ add_custom_command(TARGET rustblade POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${RUST_BIN_DIR}/shennong_rs${CMAKE_EXECUTABLE_SUFFIX}"
         "${MOONSHOT_CONFIG_OUTPUT_DIR}/shennong_rs${CMAKE_EXECUTABLE_SUFFIX}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${RUST_BIN_DIR}/moon_memory_rs${CMAKE_EXECUTABLE_SUFFIX}"
+        "${MOONSHOT_CONFIG_OUTPUT_DIR}/moon_memory_rs${CMAKE_EXECUTABLE_SUFFIX}"
     VERBATIM
 )
 

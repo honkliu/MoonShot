@@ -45,3 +45,7 @@ path = "src/bin/moon.rs"
 name = "shennong_rs"
 path = "src/bin/shennong.rs"
 
+[[bin]]
+name = "moon_memory_rs"
+path = "src/Extension/Memory/Main.rs"
+

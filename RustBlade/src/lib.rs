@@ -59,6 +59,10 @@ pub mod tokenizer_interface;
 #[path = "IndexAccess/UnifiedDecoder.rs"]
 pub mod unified_decoder;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "Extension/Memory/Memory.rs"]
+pub mod memory;
+
 #[cfg(feature = "wasm")]
 #[path = "Tools/moon_wasm/WasmApi.rs"]
 pub mod wasm_api;
