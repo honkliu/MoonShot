@@ -44,25 +44,39 @@ function renderStructuredDocument(body){
     parent.append(element);
     return element;
   };
-  const fields=(parent,value)=>{
-    if(typeof value==='string'){
-      const content=append(parent,'section');
-      if(!renderers.get('text/markdown')(value,content,true)){
-        content.className='structured-plain';content.textContent=value;
-      }
+  const label=(parent,key)=>{append(parent,'span',key===''?'""':key).className='structured-key'};
+  const fields=(parent,key,value)=>{
+    if(value!==null&&typeof value==='object'){
+      const entries=Object.entries(value),array=Array.isArray(value);
+      const branch=append(parent,'details');branch.className='structured-branch';branch.open=true;
+      const summary=append(branch,'summary');label(summary,key??'record');
+      const count=`${entries.length} ${array?`item${entries.length===1?'':'s'}`:`propert${entries.length===1?'y':'ies'}`}`;
+      append(summary,'span',array?`[${count}]`:`{${count}}`).className='structured-count';
+      const children=append(branch,'div');children.className='structured-children';
+      if(key!==null)children.dataset.field=key;
+      for(const [name,item] of entries)fields(children,name,item);
       return;
     }
-    if(value===null||typeof value!=='object'){append(parent,'span',String(value));return}
-    const list=append(parent,Array.isArray(value)?'ol':'dl');
-    for(const [key,item] of Object.entries(value)){
-      if(Array.isArray(value))fields(append(list,'li'),item);
-      else{
-        append(list,'dt',key);
-        const content=append(list,'dd');content.dataset.field=key;fields(content,item);
+    const string=typeof value==='string';
+    const content=append(parent,string?'section':'span');content.className='structured-value';
+    content.dataset.type=value===null?'null':typeof value;
+    if(key!==null)content.dataset.field=key;
+    if(string){
+      if(!renderers.get('text/markdown')(value,content,true)){
+        content.classList.add('structured-plain');content.textContent=value;
       }
+    }else content.textContent=String(value);
+    const inline=!string||(value.length<=120&&!/[\r\n]/.test(value)&&
+      (!content.children.length||(content.children.length===1&&content.firstElementChild.tagName==='P')));
+    const row=append(parent,inline?'div':'details');row.className=inline?'structured-leaf':'structured-branch';
+    if(inline){if(key!==null)label(row,key)}
+    else{
+      row.open=true;label(append(row,'summary'),key??'value');
+      content.classList.add('structured-block');
     }
+    row.append(content);
   };
-  fields(documentContent,record.value);
+  fields(documentContent,null,record.value);
   return true;
 }
 
