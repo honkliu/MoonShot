@@ -20,13 +20,17 @@ class ShennongMcpTests(unittest.TestCase):
         self.token = secrets.token_hex(32)
         self.descriptor = self.root / "service.json"
         self.log = (self.root / "service.log").open("w+b")
+        self.addCleanup(self.cleanup)
+        self.start_service()
+
+    def start_service(self, owned=False):
         executable = os.environ["SHENNONG_EXECUTABLE"]
         self.process = subprocess.Popen(
             [executable, "--index", str(self.root / "documents.idx"), "--port", "0",
-             "--service-file", str(self.descriptor), "--token", self.token],
-            stdout=self.log, stderr=self.log,
+             "--service-file", str(self.descriptor), "--token", self.token]
+            + (["--exit-on-stdin-close"] if owned else []),
+            stdin=subprocess.PIPE, stdout=self.log, stderr=self.log,
         )
-        self.addCleanup(self.cleanup)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -44,9 +48,11 @@ class ShennongMcpTests(unittest.TestCase):
         self.fail("Shennong did not become ready")
 
     def cleanup(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-            self.process.wait(timeout=15)
+        if hasattr(self, "process"):
+            self.process.stdin.close()
+            if self.process.poll() is None:
+                self.process.terminate()
+                self.process.wait(timeout=15)
         self.log.close()
         self.temp.cleanup()
 
@@ -156,6 +162,20 @@ class ShennongMcpTests(unittest.TestCase):
                     self.assertFalse(result.isError)
 
         asyncio.run(exercise())
+
+    def test_owner_pipe_shutdown_preserves_memory_and_standalone_ignores_stdin(self):
+        self.process.stdin.close()
+        self.assertEqual(self.request("/v1/health/ready")[0], 200)
+        self.process.terminate()
+        self.process.wait(timeout=15)
+        self.start_service(owned=True)
+        session = self.connect("/memmcp")
+        self.call("/memmcp", session, "memory_put", {"key": "owner-lifetime", "value": {"text": "retained"}})
+        self.process.stdin.close()
+        self.assertEqual(self.process.wait(timeout=15), 0)
+        self.start_service()
+        session = self.connect("/memmcp")
+        self.assertEqual(self.call("/memmcp", session, "memory_get", {"key": "owner-lifetime"})["value"], {"text": "retained"})
 
 
 if __name__ == "__main__":

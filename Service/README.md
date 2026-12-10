@@ -102,6 +102,11 @@ and publishes its canonical index path, origin, bearer token and PID to the
 discovery file. When a token is configured, requests require bearer authentication
 or the UI cookie established by opening `http://host:port/?token=<token>`; this
 redirects to `/ui/`. Restrict access to the discovery file and containing directory.
+
+River also passes `--exit-on-stdin-close` and keeps an owner-only stdin pipe open.
+Closing the River process that started the service closes that pipe and shuts down
+Shennong. Other River instances can start a replacement against the same directory
+when they next access memory. Standalone servers without this flag are unaffected.
 Closing clients does not shut down the service.
 
 Run the real-process MCP/REST/UI regression suite with `SHENNONG_EXECUTABLE` set

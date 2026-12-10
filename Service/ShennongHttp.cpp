@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -78,6 +79,7 @@ struct Options {
     uint16_t BgePort = 8765;
     std::string ServiceFile;
     std::string Token;
+    bool ExitOnStdinClose = false;
 };
 
 enum class SearchMode {
@@ -199,6 +201,8 @@ static Options ParseArguments(int argc, char** argv)
             options.WikiDataPath = ExpandUserPath(argv[++i]);
         } else if (arg == "--service-file" && i + 1 < argc) {
             options.ServiceFile = ExpandUserPath(argv[++i]);
+        } else if (arg == "--exit-on-stdin-close") {
+            options.ExitOnStdinClose = true;
         } else if (arg == "--token" && i + 1 < argc) {
             options.Token = argv[++i];
             if (options.Token.size() < 32 || !std::all_of(options.Token.begin(), options.Token.end(),
@@ -212,7 +216,7 @@ static Options ParseArguments(int argc, char** argv)
             std::cout << "usage: shennong [--listen 127.0.0.1] [--port 9000] [--index ~/moon.idx] "
                          "[--ui <web-directory>] "
                          "[--wiki-data <wikiextractor-root>] "
-                         "[--service-file <discovery-json>] [--token <bearer-token>] "
+                         "[--service-file <discovery-json>] [--token <bearer-token>] [--exit-on-stdin-close] "
                          "[--bge-host 127.0.0.1] [--bge-port 8765]\n";
             std::exit(0);
         } else {
@@ -1260,7 +1264,16 @@ static int Run(int argc, char** argv)
         std::cout << "Search UI: http://localhost:" << port << "/ui/\n"
                   << "Ready: http://localhost:" << port << "/v1/health/ready\n";
         std::cout.flush();
-        if (!server.listen_after_bind())
+        bool listened;
+        if (options.ExitOnStdinClose) {
+            auto listening = std::async(std::launch::async, [&server] { return server.listen_after_bind(); });
+            while (std::cin.get() != std::char_traits<char>::eof()) {}
+            server.stop();
+            listened = listening.get();
+        } else {
+            listened = server.listen_after_bind();
+        }
+        if (!listened)
             throw std::runtime_error("failed to bind HTTP server");
     } catch (const std::exception& error) {
         std::cerr << "shennong: " << error.what() << '\n';
