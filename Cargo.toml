@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "RustBlade",
+    "RustBlade/src/Extension/LangGraph",
+    "RustBlade/src/Extension/DeepSeek",
     "Tools/moon_wasm",
 ]
 resolver = "2"

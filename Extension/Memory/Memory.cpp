@@ -1,12 +1,17 @@
 #include "Memory.h"
+#include "Source.h"
 #include "IndexContext.h"
 
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
@@ -21,6 +26,94 @@ namespace {
 using Json = nlohmann::json;
 using Namespace = std::vector<std::string>;
 using Identity = std::pair<Namespace, std::string>;
+
+std::string PathText(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+}
+
+std::filesystem::path DeltaPath(std::filesystem::path path) {
+    const auto extension = path.extension();
+    if (extension.empty()) path += ".delta.idx";
+    else { path.replace_extension(); path += ".delta"; path += extension; }
+    return path;
+}
+
+struct NativeDiagnostics {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> guard{mutex};
+    std::streambuf* previous = std::cout.rdbuf(std::cerr.rdbuf());
+    ~NativeDiagnostics() { std::cout.rdbuf(previous); }
+};
+std::mutex NativeDiagnostics::mutex;
+
+bool MergeNative(IndexContext& index, const std::filesystem::path& output) {
+    NativeDiagnostics diagnostics;
+    return index.Merge(PathText(output).c_str());
+}
+
+#ifndef _WIN32
+int OpenPublishedFile(const std::filesystem::path& path, int flags) {
+    // Windows-backed POSIX mounts can briefly retain a negative lookup after
+    // rename succeeds. Do not hand the published name to native readers yet.
+    for (unsigned attempt = 0;; ++attempt) {
+        const int file = open(path.c_str(), flags);
+        if (file >= 0) return file;
+        if (errno != ENOENT || attempt == 8)
+            throw std::runtime_error("cannot open published memory index: " + PathText(path));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1u << attempt));
+    }
+}
+#endif
+
+void PublishFile(const std::filesystem::path& temporary, const std::filesystem::path& target) {
+#ifdef _WIN32
+    const auto file = CreateFileW(temporary.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot flush memory index");
+    const bool flushed = FlushFileBuffers(file) != 0;
+    CloseHandle(file);
+    if (!flushed || !MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error("cannot publish memory index: Windows error " + std::to_string(GetLastError()));
+#else
+    const int file = OpenPublishedFile(temporary, O_WRONLY);
+    const bool flushed = fsync(file) == 0;
+    close(file);
+    if (!flushed) throw std::runtime_error("cannot flush memory index");
+    std::filesystem::rename(temporary, target);
+    const int directory = open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (directory < 0) throw std::runtime_error("cannot flush index directory");
+    const bool directoryFlushed = fsync(directory) == 0;
+    close(directory);
+    if (!directoryFlushed) throw std::runtime_error("cannot flush index directory");
+    const int published = OpenPublishedFile(target, O_RDONLY);
+    close(published);
+#endif
+}
+
+void SaveEmptyIndex(const std::filesystem::path& path) {
+    IndexFileHeader header{};
+    std::memcpy(header.IFH_Magic, INDEX_FILE_MAGIC, sizeof(INDEX_FILE_MAGIC));
+    header.IFH_Version = INDEX_FORMAT_VERSION;
+    const auto end = sizeof(header) + PATH_PREFIX_SIDECAR_BYTES;
+    header.IFH_HeadTermEntryOffset = header.IFH_LeafTermBlockOffset = header.IFH_DocDataOffset = end;
+    header.IFH_IndexBlockOffset = header.IFH_TermMphfHeaderOffset = end;
+    header.IFH_TermMphfDisplacementOffset = header.IFH_TermMphfEntryOffset = end;
+    IndexBlockTable table;
+    std::vector<uint8_t> sidecar(PATH_PREFIX_SIDECAR_BYTES);
+    const PathPrefixSidecarHeader prefixHeader{};
+    std::memcpy(sidecar.data(), &prefixHeader, sizeof(prefixHeader));
+    if (!IndexSerializer::Save(header, table, nullptr, sidecar.data(), PathText(path).c_str()))
+        throw std::runtime_error("cannot save empty memory index");
+}
+
+std::unique_ptr<IndexContext> LoadNativeIndex(const std::filesystem::path& path, bool loadDelta = false) {
+    const auto text = PathText(path);
+    if (!IndexSerializer::IsValidIndex(text.c_str())) throw std::runtime_error("invalid memory index: " + text);
+    auto result = std::make_unique<IndexContext>("", text.c_str(), loadDelta);
+    if (std::memcmp(result->GetIndexFileHeader().IFH_Magic, INDEX_FILE_MAGIC, sizeof(INDEX_FILE_MAGIC)) != 0)
+        throw std::runtime_error("cannot load memory index: " + text);
+    return result;
+}
 
 struct WorkspaceLock {
 #ifdef _WIN32
@@ -128,17 +221,33 @@ uint64_t Now() {
 
 struct MemoryStore::Impl {
     WorkspaceLock lock;
+    WorkspaceLock indexLock;
     std::filesystem::path logPath;
+    std::filesystem::path indexPath;
+    std::filesystem::path basePath;
+    uint64_t baseFirstDocument = 0;
+    uint64_t baseDocuments = 0;
+    uint64_t memoryFirstDocument = 0;
+    uint64_t originalDocuments = 0;
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> sources;
     std::map<Identity, Json> items;
     uint64_t revision = 0;
     std::unique_ptr<IndexContext> index;
     std::vector<Identity> indexed;
     bool poisoned = false;
 
-    explicit Impl(const std::filesystem::path& directory) {
+    Impl(const std::filesystem::path& directory, const std::filesystem::path& requestedIndex) {
         std::filesystem::create_directories(directory);
         lock.Open(directory / "memory.lock");
-        logPath = directory / "records.jsonl";
+        logPath = std::filesystem::weakly_canonical(std::filesystem::absolute(directory / "records.jsonl"));
+        indexPath = std::filesystem::weakly_canonical(std::filesystem::absolute(requestedIndex));
+        std::filesystem::create_directories(indexPath.parent_path());
+        auto lockPath = indexPath;
+        lockPath += ".memory.lock";
+        indexLock.Open(lockPath);
+        basePath = logPath.parent_path() / "memory.base.idx";
+        if (basePath == indexPath || DeltaPath(basePath) == indexPath)
+            throw std::invalid_argument("index path conflicts with internal memory snapshot");
         if (!std::filesystem::exists(logPath)) { std::ofstream create(logPath, std::ios::binary); if (!create) throw std::runtime_error("cannot create record log"); }
         std::ifstream input(logPath, std::ios::binary);
         if (!input) throw std::runtime_error("cannot read record log");
@@ -165,15 +274,82 @@ struct MemoryStore::Impl {
                 } else if (op == "delete") items.erase(ReadIdentity(event));
                 else throw std::runtime_error("invalid stored operation");
                 ++revision;
+                sources[revision] = {start, end - start};
             }
             start = end + 1;
         }
         input.close();
         if (committed != bytes.size()) std::filesystem::resize_file(logPath, committed);
+        OpenIndex();
+    }
+
+    std::string Locator(const Json& item) const {
+        const auto [offset, length] = sources.at(item.at("revision").get<uint64_t>());
+        return "memory:records.jsonl#" + std::to_string(offset) + ":" + std::to_string(length);
+    }
+
+    Json Sourced(const Json& item) const {
+        auto result = item;
+        const auto [offset, length] = sources.at(item.at("revision").get<uint64_t>());
+        result["source"] = {{"file", "records.jsonl"}, {"offset", offset}, {"length", length}, {"locator", Locator(item)}};
+        return result;
+    }
+
+    void OpenIndex() {
+        // Freeze original postings and DocData (including quantized vectors), not
+        // their source files. This snapshot is committed before the public index
+        // can change, so the record log can always replay a failed publication.
+        if (!std::filesystem::exists(basePath)) {
+            auto temporary = basePath;
+            temporary += ".staging";
+            if (std::filesystem::exists(indexPath)) {
+                auto original = LoadNativeIndex(indexPath, true);
+                if (original->HasDelta()) {
+                    if (original->DocumentCount() == 0)
+                        std::filesystem::copy_file(DeltaPath(indexPath), temporary, std::filesystem::copy_options::overwrite_existing);
+                    else if (!MergeNative(*original, temporary))
+                        throw std::runtime_error("cannot snapshot original index delta");
+                } else std::filesystem::copy_file(indexPath, temporary, std::filesystem::copy_options::overwrite_existing);
+            } else SaveEmptyIndex(temporary);
+            PublishFile(temporary, basePath);
+        }
+        {
+            auto base = LoadNativeIndex(basePath);
+            baseDocuments = base->DocumentCount();
+            if (baseDocuments) baseFirstDocument = reinterpret_cast<const DocDataEntry*>(base->RawDocData())->DDE_DocID;
+            memoryFirstDocument = baseFirstDocument + baseDocuments;
+            for (uint64_t slot = 0; slot < baseDocuments; ++slot) {
+                const auto id = baseFirstDocument + slot;
+                if (base->GetDocDataEntry(id) && !base->GetDocPath(id).starts_with("memory:")) ++originalDocuments;
+            }
+        }
+        // Once the durable snapshot owns an imported delta, the public file is
+        // published consolidated. Do not let ordinary native readers add it twice.
+        std::filesystem::remove(DeltaPath(indexPath));
+        PublishIndex();
+    }
+
+    void PublishIndex() {
+        try {
+            // Close the sole public reader before replacement (FileAccess does
+            // not share delete handles on Windows).
+            index.reset();
+            auto temporary = indexPath;
+            temporary += ".staging";
+            BuildIndex(temporary);
+            PublishFile(temporary, indexPath);
+            index = LoadNativeIndex(indexPath);
+            NativeDiagnostics diagnostics;
+            index->VectorSearch({}, 0);
+        } catch (...) {
+            poisoned = true;
+            throw;
+        }
     }
 
     void Append(const Json& event) {
         const auto bytes = event.dump() + "\n";
+        const auto offset = std::filesystem::file_size(logPath);
         FILE* file = nullptr;
 #ifdef _WIN32
         _wfopen_s(&file, logPath.c_str(), L"ab");
@@ -191,18 +367,19 @@ struct MemoryStore::Impl {
         success = fclose(file) == 0 && success;
         if (!success) { poisoned = true; throw std::runtime_error("cannot durably append record log; reopen workspace"); }
         ++revision;
+        sources[revision] = {offset, bytes.size() - 1};
         index.reset();
     }
 
-    void BuildIndex() {
-        if (index) return;
-        auto next = std::make_unique<IndexContext>();
+    void BuildIndex(const std::filesystem::path& output) {
+        auto next = baseDocuments ? LoadNativeIndex(basePath) : std::make_unique<IndexContext>();
         indexed.clear();
         for (const auto& [id, item] : items) {
             if (item.value("index", Json(nullptr)) == false) continue;
             Document doc;
-            doc.doc_id = indexed.size();
-            doc.path = "memory:" + std::to_string(item.at("revision").get<uint64_t>());
+            doc.doc_id = next->AllocateDocumentID();
+            if (doc.doc_id > UINT32_MAX) throw std::runtime_error("too many indexed documents");
+            doc.path = Locator(item);
             doc.title = id.second;
             const auto paths = item.value("index", Json(nullptr));
             if (paths.is_array()) {
@@ -210,11 +387,36 @@ struct MemoryStore::Impl {
                 for (const auto& path : paths) SelectedText(item.at("value"), path.get<std::string>(), text);
                 for (const auto& part : text) doc.body += part + "\n";
             } else doc.body = item.at("value").dump();
-            next->AddDocument(doc, false);
+            // Native files do not identify their embedding model. An imported
+            // vector may be BGE even at the default dimension; do not mix spaces.
+            next->AddDocument(doc, baseDocuments == 0);
             indexed.push_back(id);
         }
-        next->Build();
-        index = std::move(next);
+        if (indexed.empty()) std::filesystem::copy_file(basePath, output, std::filesystem::copy_options::overwrite_existing);
+        else if (baseDocuments) {
+            const auto delta = DeltaPath(basePath);
+            if (!next->SaveIndex(PathText(delta).c_str()) || !MergeNative(*next, output))
+                throw std::runtime_error("cannot merge memory index");
+            next.reset();
+            std::filesystem::remove(delta);
+        } else if (!next->SaveIndex(PathText(output).c_str())) throw std::runtime_error("cannot save memory index");
+    }
+
+    bool IsActiveDocument(uint64_t docId) const {
+        if (poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
+        docId = ReaderDocumentIDValue(docId);
+        if (docId < baseFirstDocument) return false;
+        if (docId < memoryFirstDocument)
+            return index->GetDocDataEntry(docId) && !index->GetDocPath(docId).starts_with("memory:");
+        return docId - memoryFirstDocument < indexed.size();
+    }
+
+    Json ResolveMemoryDocument(uint64_t docId, const std::string& expectedSource) const {
+        docId = ReaderDocumentIDValue(docId);
+        if (!IsActiveDocument(docId) || docId < memoryFirstDocument) return nullptr;
+        const auto& item = items.at(indexed[docId - memoryFirstDocument]);
+        if (!expectedSource.empty() && expectedSource != Locator(item)) return nullptr;
+        return Sourced(item);
     }
 
     Json History(const Json& request) const {
@@ -237,17 +439,18 @@ struct MemoryStore::Impl {
     Json Execute(const Json& request) {
         if (poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
         const auto op = request.at("op").get<std::string>();
+        if (op == "read_source") return MemoryStore::ReadSource(logPath.parent_path(), request.at("locator").get<std::string>());
         if (op == "get") {
             const auto id = ReadIdentity(request);
             if (request.contains("revision")) {
                 const auto requested = Page(request, "revision", 0);
                 if (!requested) throw std::invalid_argument("revision must be a positive integer");
                 const auto events = History({{"namespace", id.first}, {"key", id.second}, {"after_revision", requested - 1}, {"limit", 1}});
-                if (!events.empty() && events[0].at("revision") == requested && events[0].contains("item") && ReadIdentity(events[0].at("item")) == id) return events[0].at("item");
+                if (!events.empty() && events[0].at("revision") == requested && events[0].contains("item") && ReadIdentity(events[0].at("item")) == id) return Sourced(events[0].at("item"));
                 return nullptr;
             }
             const auto found = items.find(id);
-            return found == items.end() ? Json(nullptr) : found->second;
+            return found == items.end() ? Json(nullptr) : Sourced(found->second);
         }
         if (op == "history") return History(request);
         if (op == "put") {
@@ -261,12 +464,13 @@ struct MemoryStore::Impl {
             Json item = {{"namespace", id.first}, {"key", id.second}, {"value", value}, {"created_at", old == items.end() ? now : old->second.at("created_at").get<uint64_t>()}, {"updated_at", now}, {"revision", revision + 1}, {"index", policy}};
             Append({{"op", "put"}, {"revision", revision + 1}, {"item", item}});
             items[id] = item;
-            return item;
+            PublishIndex();
+            return Sourced(item);
         }
         if (op == "delete") {
             const auto id = ReadIdentity(request);
             const bool existed = items.contains(id);
-            if (existed) { Append({{"op", "delete"}, {"revision", revision + 1}, {"namespace", id.first}, {"key", id.second}}); items.erase(id); }
+            if (existed) { Append({{"op", "delete"}, {"revision", revision + 1}, {"namespace", id.first}, {"key", id.second}}); items.erase(id); PublishIndex(); }
             return existed;
         }
         if (op == "search") {
@@ -282,12 +486,11 @@ struct MemoryStore::Impl {
                 for (const auto& [id, item] : items) candidates.emplace_back(id, nullptr);
                 std::sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) { return items.at(a.first).at("revision").template get<uint64_t>() > items.at(b.first).at("revision").template get<uint64_t>(); });
             } else {
-                BuildIndex();
                 if (indexed.empty()) return Json::array();
-                if (indexed.size() > INT_MAX) throw std::runtime_error("too many indexed documents");
-                for (const auto& hit : index->Enqueue(query.c_str(), {}, "TB", static_cast<int>(indexed.size())).Wait()) {
+                if (index->TotalDocumentCount() > INT_MAX) throw std::runtime_error("too many indexed documents");
+                for (const auto& hit : index->Enqueue(query.c_str(), {}, "TB", static_cast<int>(index->TotalDocumentCount())).Wait()) {
                     const auto docId = ReaderDocumentIDValue(hit.doc_id);
-                    if (docId < indexed.size()) candidates.emplace_back(indexed[docId], hit.score);
+                    if (docId >= memoryFirstDocument && docId - memoryFirstDocument < indexed.size()) candidates.emplace_back(indexed[docId - memoryFirstDocument], hit.score);
                 }
                 std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
             }
@@ -298,7 +501,7 @@ struct MemoryStore::Impl {
                 const auto& item = items.at(id);
                 if (prefix.size() > id.first.size() || !std::equal(prefix.begin(), prefix.end(), id.first.begin()) || (!filter.is_null() && !MatchesFilter(item.at("value"), filter))) continue;
                 if (skipped < offset) { ++skipped; continue; }
-                auto found = item;
+                auto found = Sourced(item);
                 found["score"] = score;
                 result.push_back(std::move(found));
             }
@@ -320,14 +523,33 @@ struct MemoryStore::Impl {
             for (const auto& ns : namespaces) { if (result.size() >= limit) break; if (skipped++ < offset) continue; result.push_back(ns); }
             return result;
         }
-        if (op == "info") return {{"engine", "moonshot"}, {"records", items.size()}, {"revision", revision}};
+        if (op == "info") return {{"engine", "moonshot"}, {"records", items.size()}, {"revision", revision}, {"index_path", PathText(indexPath)}, {"records_path", PathText(logPath)}};
         throw std::invalid_argument("unsupported operation: " + op);
     }
 };
 
-MemoryStore::MemoryStore(const std::filesystem::path& directory) : impl_(std::make_unique<Impl>(directory)) {}
+MemoryStore::MemoryStore(const std::filesystem::path& directory) : MemoryStore(directory, directory / "memory.idx") {}
+MemoryStore::MemoryStore(const std::filesystem::path& directory, const std::filesystem::path& indexPath) : impl_(std::make_unique<Impl>(directory, indexPath)) {}
 MemoryStore::~MemoryStore() = default;
+IndexContext& MemoryStore::Context() {
+    if (impl_->poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
+    return *impl_->index;
+}
+bool MemoryStore::IsActiveDocument(uint64_t docId) const { return impl_->IsActiveDocument(docId); }
+uint64_t MemoryStore::ActiveDocumentCount() const {
+    if (impl_->poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
+    return impl_->originalDocuments + impl_->indexed.size();
+}
+std::string MemoryStore::DocumentSource(uint64_t docId) const {
+    return IsActiveDocument(docId) ? impl_->index->GetDocPath(docId) : std::string{};
+}
+Json MemoryStore::ResolveMemoryDocument(uint64_t docId, const std::string& expectedSource) const {
+    return impl_->ResolveMemoryDocument(docId, expectedSource);
+}
 Json MemoryStore::Execute(const Json& request) { return impl_->Execute(request); }
+Json MemoryStore::ReadSource(const std::filesystem::path& directory, const std::string& locator) {
+    return moonshot::memory::ReadSource(directory, locator);
+}
 Json MemoryStore::Respond(const Json& request) {
     try { return {{"ok", true}, {"result", Execute(request)}}; }
     catch (const std::exception& error) { return {{"ok", false}, {"error", error.what()}}; }

@@ -70,6 +70,45 @@ page without sending a search request.
 Run the URL-search regression tests from the repository root with
 `node --test Test\web\search-url.test.mjs`.
 
+## MCP search and memory
+
+Every Shennong instance exposes both Streamable HTTP MCP endpoints on its existing
+port. There are no separate ordinary-index and memory modes:
+
+| Endpoint | Tools |
+| --- | --- |
+| `/mcp` | `search`, `read_document`, `index_info` |
+| `/memmcp` | `memory_put`, `memory_get`, `memory_search`, `memory_read`, `memory_history`, `memory_delete`, `memory_info` |
+
+Each client initializes an MCP session, sends `notifications/initialized`, then
+uses `tools/list` and `tools/call`. JSON responses include text and typed
+`structuredContent.result`. Sessions are endpoint-specific; deleting a session
+does not stop the process. Server-initiated SSE is not supported (GET returns 405).
+Search MCP accepts the REST search fields, with `mode` defaulting to `text`.
+Pass the search hit's `source` together with `document_id` to `read_document` to
+open the correct original even after later memory writes. The REST document route
+accepts the same optional `source` query parameter; the UI supplies it automatically.
+
+Memory tool arguments accept an optional string-array `namespace`, defaulting to
+`["memory"]`. Writes retain original revisions and preserve documents and vectors
+already in the index. Imported vector spaces are preserved, not mixed with newly
+generated memory embeddings; vector availability is reported by `index_info`.
+A missing index is initialized empty. Ordinary existing-index CLI arguments and
+the UI, REST search, document previews and health routes remain available.
+
+For application-managed localhost instances, use `--port 0 --service-file <path>
+--token <random-token>`. The service allocates a port, owns the index exclusively,
+and publishes its canonical index path, origin, bearer token and PID to the
+discovery file. When a token is configured, requests require bearer authentication
+or the UI cookie established by opening `http://host:port/?token=<token>`; this
+redirects to `/ui/`. Restrict access to the discovery file and containing directory.
+Closing clients does not shut down the service.
+
+Run the real-process MCP/REST/UI regression suite with `SHENNONG_EXECUTABLE` set
+to the native executable and the Python MCP SDK installed:
+`python Test\web\test_service_mcp.py`. The SDK is test tooling only; the service
+does not require Python.
+
 ## Command-Line Search
 
 ```powershell

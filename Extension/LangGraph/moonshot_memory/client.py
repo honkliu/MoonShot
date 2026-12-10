@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -10,12 +11,13 @@ class MemoryClient:
     def __init__(
         self,
         *,
+        directory: str | os.PathLike[str] | None = None,
         command: Sequence[str] | None = None,
         address: tuple[str, int] | None = None,
         timeout: float = 30,
     ):
-        if (command is None) == (address is None):
-            raise ValueError("provide exactly one of command or address")
+        if sum(option is not None for option in (directory, command, address)) != 1:
+            raise ValueError("provide exactly one of directory, command or address")
         if command is not None and (isinstance(command, str) or not command):
             raise ValueError("command must be a nonempty argument sequence")
         self._lock = threading.RLock()
@@ -23,7 +25,12 @@ class MemoryClient:
         self._timeout = timeout
         self._closed = False
         self._process = None
-        if command is not None:
+        self._native = None
+        if directory is not None:
+            from ._native import NativeMemory
+
+            self._native = NativeMemory(os.fspath(directory))
+        elif command is not None:
             self._process = subprocess.Popen(
                 list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 text=True, encoding="utf-8", bufsize=1,
@@ -39,7 +46,9 @@ class MemoryClient:
         with self._lock:
             if self._closed:
                 raise RuntimeError("memory client is closed")
-            if self._address is not None:
+            if self._native is not None:
+                line = self._native.request(encoded)
+            elif self._address is not None:
                 with socket.create_connection(self._address, self._timeout) as connection:
                     connection.sendall(encoded.encode("utf-8"))
                     with connection.makefile("r", encoding="utf-8") as reader:
@@ -58,11 +67,16 @@ class MemoryClient:
                 raise RuntimeError(response.get("error", "memory request failed"))
             return response["result"]
 
+    def read_document(self, locator: str) -> dict[str, Any]:
+        return self.request({"op": "read_source", "locator": locator})
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            if self._native is not None:
+                self._native.close()
             if self._process is not None:
                 if self._process.stdin is not None:
                     self._process.stdin.close()

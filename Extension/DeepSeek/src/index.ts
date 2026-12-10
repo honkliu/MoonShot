@@ -69,6 +69,19 @@ export function createMemoryTools(client: MemoryClient, namespace: readonly stri
       }, exec.signal),
     }),
     defineTool({
+      name: 'memory_read',
+      description: 'Read an original packed memory document using a search result source locator. Scope is fixed by the host.',
+      parameters: { locator: { type: 'string', required: true } },
+      output,
+      execute: async (args, exec) => {
+        const item = await client.readDocument(args.locator, exec.signal);
+        if (!item || typeof item !== 'object' || Array.isArray(item) || JSON.stringify(item.namespace) !== JSON.stringify(scope)) {
+          throw new Error('source is outside this plugin namespace');
+        }
+        return item;
+      },
+    }),
+    defineTool({
       name: 'memory_delete',
       description: 'Remove a memory from active retrieval by key. Original log evidence is retained; this is not physical erasure.',
       parameters: { key: { type: 'string', required: true } },

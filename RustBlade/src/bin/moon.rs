@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -687,13 +687,13 @@ fn execute_search(
     Ok(paths)
 }
 
-fn page_file(path: &Path) -> io::Result<()> {
-    let input = BufReader::new(File::open(path)?);
+fn page_text(input: impl BufRead) -> io::Result<()> {
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mut lines_on_page = 0usize;
     for line in input.lines() {
         println!("{}", line?);
         lines_on_page += 1;
-        if lines_on_page == 20 {
+        if interactive && lines_on_page == 20 {
             print!("-- More -- (Enter to continue, q then Enter to quit)");
             io::stdout().flush()?;
             let mut answer = String::new();
@@ -706,6 +706,20 @@ fn page_file(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn page_file(path: &str, index: &Path) -> io::Result<()> {
+    if path.starts_with("memory:") {
+        let item = rustblade::memory::MemoryStore::read_source(
+            index.parent().unwrap_or_else(|| Path::new(".")),
+            path,
+        )
+        .map_err(rust_error)?;
+        let text = serde_json::to_string_pretty(&item).map_err(rust_error)?;
+        page_text(text.as_bytes())
+    } else {
+        page_text(BufReader::new(File::open(path)?))
+    }
 }
 
 fn interactive(index: &Path, options: SearchOptions) -> io::Result<()> {
@@ -855,8 +869,8 @@ fn interactive(index: &Path, options: SearchOptions) -> io::Result<()> {
                 println!("result {number} is not available; run a search first");
             } else if last_paths[number - 1].is_empty() {
                 println!("result {number} has no file path");
-            } else if page_file(Path::new(&last_paths[number - 1])).is_err() {
-                println!("unable to read: {}", last_paths[number - 1]);
+            } else if let Err(error) = page_file(&last_paths[number - 1], index) {
+                println!("unable to read: {} ({error})", last_paths[number - 1]);
             }
         } else if query.starts_with('/') {
             println!("unknown command: {query} (try /h)");

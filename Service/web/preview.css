@@ -89,6 +89,8 @@
 
 .preview-bar a { color: #1a73e8; text-decoration: none; }
 .preview-bar a:hover { text-decoration: underline; }
+.preview-bar a { white-space: nowrap; }
+.preview-bar .record-format[aria-current="true"] { font-weight: 700; text-decoration: underline; }
 .preview-bar button { background: none; color: #64748b; font-size: 27px; }
 .preview-bar button:hover { color: #202124; }
 .preview-bar button:focus-visible { border-radius: 4px; outline: 2px solid #1a73e8; }
@@ -121,6 +123,10 @@
 #document-content.markdown td { padding: 7px 12px; border: 1px solid #cbd5e1; }
 #document-content.markdown img { max-width: 100%; }
 #document-content.markdown a { color: #1a73e8; }
+
+#document-content.structured-document dt { margin-top: 12px; font-weight: 600; }
+#document-content.structured-document dd { margin-left: 16px; }
+#document-content.structured-document .structured-plain { white-space: pre-wrap; }
 
 iframe { width: 100%; height: calc(100% - 48px); border: 0; background: #fff; }
 

@@ -14,6 +14,9 @@
 #endif
 
 #include "moonshot.h"
+#include "Memory.h"
+#include "McpEndpoint.h"
+#include "ServiceTools.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -31,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -58,6 +62,12 @@ static constexpr size_t MAX_DOCUMENT_BYTES = 1024 * 1024;
 static constexpr long BGE_TIMEOUT_MS = 2000;
 static constexpr std::string_view WIKI_LOCATOR_PREFIX = "wiki:";
 
+static std::string PathText(const std::filesystem::path& path)
+{
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+}
+
 struct Options {
     std::string ListenAddress = "127.0.0.1";
     uint16_t Port = 9000;
@@ -66,6 +76,8 @@ struct Options {
     std::string WikiDataPath;
     std::string BgeHost = "127.0.0.1";
     uint16_t BgePort = 8765;
+    std::string ServiceFile;
+    std::string Token;
 };
 
 enum class SearchMode {
@@ -162,7 +174,7 @@ static uint16_t ParsePort(const std::string& value, std::string_view option)
 {
     char* end = nullptr;
     const long parsed = std::strtol(value.c_str(), &end, 10);
-    if (value.empty() || !end || *end != '\0' || parsed < 1 || parsed > 65535)
+    if (value.empty() || !end || *end != '\0' || parsed < (option == "--port" ? 0 : 1) || parsed > 65535)
         throw std::runtime_error("invalid " + std::string(option) + " value");
     return static_cast<uint16_t>(parsed);
 }
@@ -171,7 +183,7 @@ static Options ParseArguments(int argc, char** argv)
 {
     Options options;
     options.IndexPath = DefaultIndexPath();
-    options.WebPath = (std::filesystem::absolute(argv[0]).parent_path() / "web").string();
+    options.WebPath = PathText(std::filesystem::absolute(std::filesystem::u8path(argv[0])).parent_path() / "web");
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -185,6 +197,13 @@ static Options ParseArguments(int argc, char** argv)
             options.WebPath = ExpandUserPath(argv[++i]);
         } else if (arg == "--wiki-data" && i + 1 < argc) {
             options.WikiDataPath = ExpandUserPath(argv[++i]);
+        } else if (arg == "--service-file" && i + 1 < argc) {
+            options.ServiceFile = ExpandUserPath(argv[++i]);
+        } else if (arg == "--token" && i + 1 < argc) {
+            options.Token = argv[++i];
+            if (options.Token.size() < 32 || !std::all_of(options.Token.begin(), options.Token.end(),
+                    [](unsigned char ch) { return std::isalnum(ch) || ch == '-' || ch == '_'; }))
+                throw std::runtime_error("--token requires at least 32 URL-safe characters");
         } else if ((arg == "--bge-host" || arg == "--gbe-host") && i + 1 < argc) {
             options.BgeHost = argv[++i];
         } else if ((arg == "--bge-port" || arg == "--gbe-port") && i + 1 < argc) {
@@ -193,6 +212,7 @@ static Options ParseArguments(int argc, char** argv)
             std::cout << "usage: shennong [--listen 127.0.0.1] [--port 9000] [--index ~/moon.idx] "
                          "[--ui <web-directory>] "
                          "[--wiki-data <wikiextractor-root>] "
+                         "[--service-file <discovery-json>] [--token <bearer-token>] "
                          "[--bge-host 127.0.0.1] [--bge-port 8765]\n";
             std::exit(0);
         } else {
@@ -517,7 +537,7 @@ static SearchRequest ParseSearchRequest(const json& body, size_t documentCount)
         request.Query = body["query"].get<std::string>();
     }
     request.Vector = ParseVector(body);
-    request.Offset = ReadSize(body, "offset", 0, 0, documentCount - 1);
+    request.Offset = ReadSize(body, "offset", 0, 0, documentCount == 0 ? 0 : documentCount - 1);
     request.Limit = ReadSize(body, "limit", 20, 1, MAX_PAGE_SIZE);
 
     const bool hasQuery = !request.Query.empty();
@@ -664,6 +684,16 @@ static bool ReadJsonString(const json& value, const char* name, std::string& out
     return true;
 }
 
+static std::filesystem::path RecordDirectory(const std::string& indexPath)
+{
+    const auto path = std::filesystem::u8path(indexPath);
+    return path.filename() == "memory.idx" ? path.parent_path()
+        : std::filesystem::path(path).concat(".records");
+}
+
+static std::string MakeRequestId();
+static json SearchResponseJson(const SearchResponse& response, const std::string& requestId);
+
 class SearchService {
 public:
     SearchService(std::string indexPath,
@@ -672,10 +702,8 @@ public:
                   uint16_t bgePort)
         : m_IndexPath(std::move(indexPath))
         , m_Embedding(std::move(bgeHost), bgePort)
-        , m_Context("", m_IndexPath.c_str())
+        , m_Memory(RecordDirectory(m_IndexPath), std::filesystem::u8path(m_IndexPath))
     {
-        if (m_Context.DocumentCount() == 0)
-            throw std::runtime_error("index loaded with zero documents: " + m_IndexPath);
         if (!wikiDataPath.empty()) {
             std::error_code error;
             m_WikiDataRoot = std::filesystem::canonical(wikiDataPath, error);
@@ -686,6 +714,8 @@ public:
 
     SearchResponse Search(SearchRequest request)
     {
+        std::lock_guard guard(m_Mutex);
+        auto& context = m_Memory.Context();
         const auto started = std::chrono::steady_clock::now();
 
         if ((request.Mode == SearchMode::Vector || request.Mode == SearchMode::Hybrid)
@@ -699,7 +729,7 @@ public:
         }
 
         if (!request.Vector.empty()) {
-            const size_t dimension = m_Context.VectorDimension();
+            const size_t dimension = context.VectorDimension();
             if (dimension > 0 && request.Vector.size() != dimension) {
                 throw ApiError(422, "invalid_vector_dimension",
                                "expected " + std::to_string(dimension)
@@ -711,20 +741,29 @@ public:
                 squaredNorm += static_cast<double>(component) * component;
             if (!(squaredNorm > 0.0) || !std::isfinite(squaredNorm))
                 throw ApiError(422, "invalid_vector", "vector must have a finite non-zero magnitude");
-            if (dimension == 0 || m_Context.VectorCount() == 0)
+            if (dimension == 0 || context.VectorCount() == 0)
                 throw ApiError(503, "vector_search_unavailable", "the loaded index has no vector index");
         }
 
-        const size_t resultWindow = std::min<size_t>(m_Context.TotalDocumentCount(),
-                             request.Offset + request.Limit + 1);
         const std::string query = request.Mode == SearchMode::Vector ? "" : request.Query;
-        auto task = m_Context.Enqueue(query.c_str(),
-                                      std::move(request.Vector),
-                                      request.Streams.c_str(),
-                                      static_cast<int>(resultWindow),
-                                      QueryCompileMode::WeakAndBigramBoostForDoc,
-                                      request.EfSearch);
-        const std::vector<SearchResult> results = task.Wait();
+        const auto count = static_cast<size_t>(context.TotalDocumentCount());
+        const auto needed = request.Offset + request.Limit + 1;
+        size_t window = std::min(count, needed);
+        std::vector<SearchResult> results;
+        for (;;) {
+            if (window > static_cast<size_t>(std::numeric_limits<int>::max()))
+                throw ApiError(422, "result_window_too_large", "requested result window is too large");
+            auto task = context.Enqueue(query.c_str(), request.Vector, request.Streams.c_str(),
+                                        static_cast<int>(window), QueryCompileMode::WeakAndBigramBoostForDoc,
+                                        request.EfSearch);
+            results = task.Wait();
+            const auto returned = results.size();
+            std::erase_if(results, [&](const auto& hit) {
+                return !m_Memory.IsActiveDocument(ReaderDocumentIDValue(hit.doc_id));
+            });
+            if (results.size() >= needed || returned < window || window >= count) break;
+            window = std::min(count, window + std::max<size_t>(window, 1));
+        }
 
         SearchResponse response;
         response.Mode = request.Mode;
@@ -741,8 +780,12 @@ public:
                 i + 1,
                 documentId,
                 result.score,
-                m_Context.GetDocPath(documentId),
+                context.GetDocPath(documentId),
             };
+            if (hit.Path.starts_with("memory:")) {
+                const auto item = m_Memory.ResolveMemoryDocument(documentId);
+                if (!item.is_null()) { hit.Kind = "memory"; hit.Title = item.at("key").get<std::string>(); }
+            }
             if (hit.Path.starts_with(WIKI_LOCATOR_PREFIX)) {
                 try {
                     const WikiRecord record = ReadWikiRecord(hit.Path);
@@ -764,14 +807,16 @@ public:
 
     json ReadyStatus() const
     {
-        const IndexFileHeader& header = m_Context.GetIndexFileHeader();
+        std::lock_guard guard(m_Mutex);
+        auto& context = m_Memory.Context();
+        const IndexFileHeader& header = context.GetIndexFileHeader();
         return {
             {"status", "ready"},
             {"index", m_IndexPath},
-            {"documents", header.IFH_NumDocuments},
+            {"documents", m_Memory.ActiveDocumentCount()},
             {"avg_doc_len", header.IFH_AvgDocLength},
-            {"vector_count", m_Context.VectorCount()},
-            {"vector_dim", m_Context.VectorDimension()},
+            {"vector_count", context.VectorCount()},
+            {"vector_dim", context.VectorDimension()},
             {"wiki_data_configured", m_WikiDataRoot.has_value()},
             {"embedding", {
                 {"configured", true},
@@ -783,14 +828,45 @@ public:
 
     size_t DocumentCount() const
     {
-        return static_cast<size_t>(m_Context.TotalDocumentCount());
+        std::lock_guard guard(m_Mutex);
+        return static_cast<size_t>(m_Memory.ActiveDocumentCount());
     }
 
-    json GetDocument(uint64_t documentId) const
+    json SearchJson(const json& body)
     {
-        const std::string path = m_Context.GetDocPath(documentId);
+        std::lock_guard guard(m_Mutex);
+        return SearchResponseJson(Search(ParseSearchRequest(body, DocumentCount())), MakeRequestId());
+    }
+
+    json Memory(const std::string& name, json args)
+    {
+        std::lock_guard guard(m_Mutex);
+        static const std::map<std::string, std::string> operations{
+            {"memory_put", "put"}, {"memory_get", "get"}, {"memory_search", "search"},
+            {"memory_read", "read_source"}, {"memory_history", "history"},
+            {"memory_delete", "delete"}, {"memory_info", "info"}};
+        args["op"] = operations.at(name);
+        if (!args.contains("namespace")) args["namespace"] = json::array({"memory"});
+        auto result = m_Memory.Execute(args);
+        if (name == "memory_read" && result.at("namespace") != args.at("namespace"))
+            throw std::invalid_argument("source is outside requested namespace");
+        return result;
+    }
+
+    json GetDocument(uint64_t documentId, const std::string& source = "") const
+    {
+        std::lock_guard guard(m_Mutex);
+        if (source.starts_with("memory:"))
+            return MemoryPreview(documentId, moonshot::memory::MemoryStore::ReadSource(RecordDirectory(m_IndexPath), source));
+        const std::string path = m_Memory.DocumentSource(documentId);
+        if (!source.empty() && source != path)
+            throw ApiError(409, "document_changed", "document changed; search again");
+        if (!m_Memory.IsActiveDocument(documentId))
+            throw ApiError(404, "document_not_found", "document was not found");
         if (path.empty())
             throw ApiError(404, "document_not_found", "document was not found");
+        if (path.starts_with("memory:"))
+            return MemoryPreview(documentId, m_Memory.ResolveMemoryDocument(documentId));
         if (path.starts_with(WIKI_LOCATOR_PREFIX)) {
             WikiRecord record = ReadWikiRecord(path);
             return {
@@ -849,6 +925,13 @@ public:
     }
 
 private:
+    static json MemoryPreview(uint64_t id, const json& item)
+    {
+        return {{"document_id", std::to_string(id)}, {"kind", "memory"},
+                {"title", item.at("key")}, {"content_type", "application/json; charset=utf-8"},
+                {"content", item.dump(2)}, {"truncated", false}};
+    }
+
     WikiRecord ReadWikiRecord(const std::string& locator) const
     {
         if (!m_WikiDataRoot)
@@ -897,7 +980,8 @@ private:
     std::string m_IndexPath;
     std::optional<std::filesystem::path> m_WikiDataRoot;
     BgeEmbeddingClient m_Embedding;
-    IndexContext m_Context;
+    mutable std::recursive_mutex m_Mutex;
+    mutable moonshot::memory::MemoryStore m_Memory;
 };
 
 static std::string MakeRequestId()
@@ -917,6 +1001,7 @@ static json SearchResponseJson(const SearchResponse& response, const std::string
             {"document_id", std::to_string(hit.DocumentId)},
             {"score", std::isfinite(hit.Score) ? json(hit.Score) : json(nullptr)},
             {"path", hit.Path.empty() ? json(nullptr) : json(hit.Path)},
+            {"source", hit.Path.empty() ? json(nullptr) : json(hit.Path)},
             {"kind", hit.Kind.empty() ? json(nullptr) : json(hit.Kind)},
             {"external_id", hit.ExternalId.empty() ? json(nullptr) : json(hit.ExternalId)},
             {"title", hit.Title.empty() ? json(nullptr) : json(hit.Title)},
@@ -981,8 +1066,32 @@ static void ConfigureServer(httplib::Server& server,
     server.Get("/", [](const httplib::Request&, httplib::Response& response) {
         response.set_redirect("/ui/");
     });
-    if (!server.set_mount_point("/ui", webPath))
+    std::error_code webError;
+    const auto webRoot = std::filesystem::canonical(std::filesystem::u8path(webPath), webError);
+    if (webError || !std::filesystem::is_directory(webRoot))
         throw std::runtime_error("failed to mount web UI directory: " + webPath);
+    server.Get("/ui", [](const auto&, auto& response) { response.set_redirect("/ui/"); });
+    // cpp-httplib joins URL slashes to native paths, which breaks Windows \\?\ paths.
+    server.Get(R"(/ui/(.*))", [webRoot](const httplib::Request& request, httplib::Response& response) {
+        const auto relative = std::filesystem::u8path(request.matches[1].str());
+        std::error_code error;
+        const auto file = std::filesystem::canonical(webRoot / (relative.empty() ? "index.html" : relative), error);
+        if (error || !IsWithin(webRoot, file) || !std::filesystem::is_regular_file(file, error)) {
+            SetErrorResponse(response, 404, MakeRequestId(), "not_found", "UI asset not found");
+            return;
+        }
+        std::ifstream input(file, std::ios::binary);
+        if (!input) { SetErrorResponse(response, 404, MakeRequestId(), "not_found", "UI asset not found"); return; }
+        std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        static const std::map<std::string, std::string> types{
+            {".html", "text/html; charset=utf-8"}, {".js", "text/javascript; charset=utf-8"},
+            {".css", "text/css; charset=utf-8"}, {".json", "application/json"},
+            {".svg", "image/svg+xml"}, {".png", "image/png"}, {".jpg", "image/jpeg"},
+            {".jpeg", "image/jpeg"}, {".ico", "image/x-icon"}, {".wasm", "application/wasm"},
+            {".woff", "font/woff"}, {".woff2", "font/woff2"}};
+        const auto type = types.find(file.extension().string());
+        response.set_content(std::move(content), type == types.end() ? "application/octet-stream" : type->second);
+    });
 
     server.Get("/v1/health/live", [](const httplib::Request&, httplib::Response& response) {
         SetJsonResponse(response, 200, {{"status", "alive"}});
@@ -996,10 +1105,7 @@ static void ConfigureServer(httplib::Server& server,
                                          httplib::Response& response) {
         const std::string requestId = MakeRequestId();
         try {
-            const json body = json::parse(request.body);
-            SearchRequest searchRequest = ParseSearchRequest(body, service.DocumentCount());
-            SetJsonResponse(response, 200,
-                            SearchResponseJson(service.Search(std::move(searchRequest)), requestId));
+            SetJsonResponse(response, 200, service.SearchJson(json::parse(request.body)));
         } catch (const json::parse_error&) {
             SetErrorResponse(response, 400, requestId, "invalid_json", "request body is not valid JSON");
         } catch (const ApiError& error) {
@@ -1014,9 +1120,10 @@ static void ConfigureServer(httplib::Server& server,
                                                        httplib::Response& response) {
         const std::string requestId = MakeRequestId();
         try {
-            const json document = service.GetDocument(ParseDocumentId(request.matches[1].str()));
+            const json document = service.GetDocument(ParseDocumentId(request.matches[1].str()),
+                                                       request.get_param_value("source"));
             if (request.has_param("raw") && request.get_param_value("raw") == "1"
-                && document.at("kind") == "file") {
+                && (document.at("kind") == "file" || document.at("kind") == "memory")) {
                 response.status = 200;
                 response.set_content(document.at("content").get<std::string>(),
                                      "text/plain; charset=utf-8");
@@ -1040,19 +1147,89 @@ static void ConfigureServer(httplib::Server& server,
     });
 }
 
+static void ConfigureAccess(httplib::Server& server, const Options& options)
+{
+    server.set_pre_routing_handler([token = options.Token](const httplib::Request& request,
+                                                          httplib::Response& response) {
+        using Result = httplib::Server::HandlerResponse;
+        const auto origin = request.get_header_value("Origin");
+        if (!origin.empty() && origin != "http://" + request.get_header_value("Host")
+            && origin != "https://" + request.get_header_value("Host")) {
+            SetJsonResponse(response, 403, {{"error", "origin is not allowed"}});
+            return Result::Handled;
+        }
+        if (token.empty()) return Result::Unhandled;
+        if (request.path == "/" && request.has_param("token") && request.get_param_value("token") == token) {
+            response.set_header("Set-Cookie", "shennong_token_" + token.substr(0, 16) + "=" + token + "; HttpOnly; SameSite=Lax; Path=/");
+            response.set_header("Referrer-Policy", "no-referrer");
+            response.set_redirect("/ui/");
+            return Result::Handled;
+        }
+        bool authorized = request.get_header_value("Authorization") == "Bearer " + token;
+        const auto cookies = request.get_header_value("Cookie");
+        for (size_t start = 0; start < cookies.size();) {
+            const auto end = cookies.find(';', start);
+            auto cookie = cookies.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            const auto first = cookie.find_first_not_of(' ');
+            if (first != std::string::npos && cookie.substr(first) == "shennong_token_" + token.substr(0, 16) + "=" + token) authorized = true;
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        if (authorized) return Result::Unhandled;
+        response.set_header("WWW-Authenticate", "Bearer");
+        SetJsonResponse(response, 401, {{"error", "authentication required"}});
+        return Result::Handled;
+    });
+    server.set_exception_handler([](const auto&, auto& response, std::exception_ptr) {
+        SetJsonResponse(response, 500, {{"error", "request processing failed"}});
+    });
+}
+
+static void PublishServiceFile(const Options& options, int port)
+{
+    if (options.ServiceFile.empty()) return;
+    const auto path = std::filesystem::u8path(options.ServiceFile);
+    auto temporary = path;
+    temporary += ".tmp";
+    const json value{{"version", 1}, {"url", "http://" + options.ListenAddress + ":" + std::to_string(port)},
+                     {"index_path", options.IndexPath}, {"token", options.Token},
+#ifdef _WIN32
+                     {"pid", GetCurrentProcessId()}
+#else
+                     {"pid", getpid()}
+#endif
+    };
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output || !(output << value.dump() << '\n') || !output.flush())
+            throw std::runtime_error("cannot write service discovery file");
+    }
+    std::filesystem::permissions(temporary, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                               std::filesystem::perm_options::replace);
+#ifdef _WIN32
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::runtime_error("cannot publish service discovery file");
+#else
+    std::filesystem::rename(temporary, path);
+#endif
+}
+
 } // namespace
 
-int main(int argc, char** argv)
+static int Run(int argc, char** argv)
 {
     try {
 #ifdef _WIN32
         SocketRuntime socketRuntime;
 #endif
-        const Options options = ParseArguments(argc, argv);
-        if (!std::filesystem::is_regular_file(options.IndexPath)) {
-            std::cerr << "index not found: " << options.IndexPath << '\n';
-            return 2;
-        }
+        Options options = ParseArguments(argc, argv);
+        const auto indexPath = std::filesystem::weakly_canonical(std::filesystem::absolute(std::filesystem::u8path(options.IndexPath)));
+        std::filesystem::create_directories(indexPath.parent_path());
+        options.IndexPath = PathText(indexPath);
+        if (!options.ServiceFile.empty() && options.Token.empty())
+            throw std::runtime_error("--service-file requires --token");
+        if (!options.ServiceFile.empty() && options.ListenAddress != "127.0.0.1")
+            throw std::runtime_error("managed service discovery requires --listen 127.0.0.1");
 
         std::cout << "ShenNong HTTP service starting\n"
                   << "Index: " << options.IndexPath << '\n'
@@ -1064,10 +1241,26 @@ int main(int argc, char** argv)
                       options.BgePort);
         httplib::Server server;
         ConfigureServer(server, service, options.WebPath);
+        ConfigureAccess(server, options);
+        moonshot::service::McpEndpoint searchMcp(server, "/mcp", moonshot::service::SearchTools(),
+            [&service](const std::string& name, json args) -> json {
+                if (name == "index_info") return service.ReadyStatus();
+                if (name == "read_document") return service.GetDocument(ParseDocumentId(args.at("document_id").get<std::string>()), args.value("source", ""));
+                if (!args.contains("mode")) args["mode"] = "text";
+                return service.SearchJson(args);
+            });
+        moonshot::service::McpEndpoint memoryMcp(server, "/memmcp", moonshot::service::MemoryTools(),
+            [&service](const std::string& name, const json& args) { return service.Memory(name, args); });
 
-        std::cout << "Search UI: http://localhost:" << options.Port << "/ui/\n"
-                  << "Ready: http://localhost:" << options.Port << "/v1/health/ready\n";
-        if (!server.listen(options.ListenAddress, options.Port))
+        const int port = options.Port == 0 ? server.bind_to_any_port(options.ListenAddress)
+            : server.bind_to_port(options.ListenAddress, options.Port) ? options.Port : -1;
+        if (port <= 0) throw std::runtime_error("failed to bind HTTP server");
+        PublishServiceFile(options, port);
+
+        std::cout << "Search UI: http://localhost:" << port << "/ui/\n"
+                  << "Ready: http://localhost:" << port << "/v1/health/ready\n";
+        std::cout.flush();
+        if (!server.listen_after_bind())
             throw std::runtime_error("failed to bind HTTP server");
     } catch (const std::exception& error) {
         std::cerr << "shennong: " << error.what() << '\n';
@@ -1075,3 +1268,16 @@ int main(int argc, char** argv)
     }
     return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv)
+{
+    std::vector<std::string> arguments;
+    for (int i = 0; i < argc; ++i) arguments.push_back(PathText(std::filesystem::path(argv[i])));
+    std::vector<char*> pointers;
+    for (auto& argument : arguments) pointers.push_back(argument.data());
+    return Run(argc, pointers.data());
+}
+#else
+int main(int argc, char** argv) { return Run(argc, argv); }
+#endif

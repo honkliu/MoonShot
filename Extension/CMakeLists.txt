@@ -7,6 +7,9 @@ target_include_directories(MoonShotMemory PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Me
 
 add_executable(moon_memory Memory/Main.cpp)
 target_link_libraries(moon_memory PRIVATE MoonShot::Memory)
+
+add_executable(moon_memory_test Memory/MemoryTest.cpp)
+target_link_libraries(moon_memory_test PRIVATE MoonShot::Memory)
 if(WIN32)
     target_link_libraries(moon_memory PRIVATE ws2_32)
 endif()

@@ -32,6 +32,7 @@ endif()
 
 add_executable(shennong
     ShennongHttp.cpp
+    McpEndpoint.cpp
 )
 
 add_executable(shennong_cli
@@ -40,6 +41,7 @@ add_executable(shennong_cli
 
 target_link_libraries(shennong PRIVATE
     MoonShot::MoonShot
+    MoonShot::Memory
     ${SHENNONG_HTTPLIB_TARGET}
     ${SHENNONG_JSON_TARGET}
 )
@@ -57,6 +59,9 @@ add_custom_target(shennong_web ALL
     VERBATIM
 )
 add_dependencies(shennong shennong_web)
+
+install(TARGETS shennong RUNTIME DESTINATION bin)
+install(DIRECTORY web DESTINATION bin)
 
 if(WIN32)
     target_link_libraries(shennong PRIVATE ws2_32)

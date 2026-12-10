@@ -7,11 +7,10 @@ Usage:
     python3 serve.py ~/moon.idx         # auto-load idx at startup
     python3 serve.py ~/moon.idx 8080    # custom port
 """
-import sys, os, json, struct, http.server, socketserver, urllib.parse, mimetypes, socket
+import sys, os, json, struct, http.server, socketserver, urllib.parse, mimetypes, socket, re
 
 idx_path = sys.argv[1] if len(sys.argv) > 1 else ''
 port     = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
-LARGE_INDEX_COPY_LIMIT = 128 * 1024 * 1024
 DOC_REC_SIZE = 256
 DOC_PATH_MAX = 64
 DOC_PATH_OFFSET = 192
@@ -147,20 +146,9 @@ if idx_path:
         if rel.startswith('..'):
             raise ValueError('outside serving root')
     except ValueError:
-        # Cross-drive or outside root. Small files are copied for ordinary static
-        # loading; large files are exposed through /idx-range so startup does not
-        # duplicate a multi-GB index before the viewer can show a header summary.
-        if os.path.getsize(abs_idx) > LARGE_INDEX_COPY_LIMIT:
-            rel = '__configured_idx__'
-            print(f'Large idx range-served  →  {abs_idx}')
-        else:
-            import shutil
-            dest = os.path.join(script_dir, 'moon.idx')
-            if abs_idx != dest:
-                shutil.copy2(abs_idx, dest)
-                print(f'Copied idx  →  {dest}')
-            abs_idx = dest
-            rel = 'moon.idx'
+        # Keep the original index location: packed originals live beside it.
+        rel = '__configured_idx__'
+        print(f'Idx served in place  ->  {abs_idx}')
     config_val = rel.replace('\\', '/')
     served_idx_abs = abs_idx
     served_idx_size = os.path.getsize(abs_idx) if os.path.isfile(abs_idx) else 0
@@ -195,7 +183,7 @@ class MoonShotHandler(http.server.SimpleHTTPRequestHandler):
             self.path = '/index.html'
             parsed = urllib.parse.urlparse(self.path)
 
-        if parsed.path == '/idx-range':
+        if parsed.path in ('/idx-range', '/__configured_idx__'):
             if not served_idx_abs or not os.path.isfile(served_idx_abs):
                 self.send_error(404, 'no configured idx')
                 return
@@ -203,7 +191,8 @@ class MoonShotHandler(http.server.SimpleHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query)
             try:
                 start = int(query.get('start', ['0'])[0])
-                length = int(query.get('length', ['96'])[0])
+                length = (os.path.getsize(served_idx_abs) if parsed.path == '/__configured_idx__'
+                          else int(query.get('length', ['96'])[0]))
             except ValueError:
                 self.send_error(400, 'invalid range')
                 return
@@ -220,7 +209,7 @@ class MoonShotHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(500, str(exc))
                 return
 
-            self.send_response(206)
+            self.send_response(200 if parsed.path == '/__configured_idx__' else 206)
             self.send_header('Content-Type', 'application/octet-stream')
             self.send_header('Accept-Ranges', 'bytes')
             self.send_header('Content-Range', f'bytes {start}-{start + len(data) - 1}/{size}' if data else f'bytes */{size}')
@@ -293,20 +282,44 @@ class MoonShotHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(400, 'missing path')
                 return
 
-            file_path = os.path.abspath(os.path.expanduser(raw_path))
+            memory_range = None
+            if raw_path.startswith('memory:'):
+                match = re.fullmatch(r'memory:records\.jsonl#([0-9]+):([0-9]+)', raw_path)
+                if not match:
+                    self.send_error(400, 'invalid packed memory locator')
+                    return
+                if not served_idx_abs:
+                    self.send_error(404, 'select records.jsonl in the browser or start serve.py with memory.idx')
+                    return
+                file_path = os.path.join(os.path.dirname(served_idx_abs), 'records.jsonl')
+                memory_range = tuple(map(int, match.groups()))
+            else:
+                file_path = os.path.abspath(os.path.expanduser(raw_path))
             if not os.path.isfile(file_path):
                 self.send_error(404, 'file not found')
                 return
 
             try:
                 with open(file_path, 'rb') as f:
-                    data = f.read()
+                    if memory_range is None:
+                        data = f.read()
+                    else:
+                        offset, length = memory_range
+                        if offset + length > os.fstat(f.fileno()).st_size:
+                            self.send_error(416, 'packed memory range exceeds records.jsonl')
+                            return
+                        f.seek(offset)
+                        data = f.read(length)
+                        if len(data) != length:
+                            self.send_error(416, 'incomplete packed memory record')
+                            return
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return
 
             self.send_response(200)
-            content_type = mimetypes.guess_type(file_path)[0] or 'application/octet-stream'
+            content_type = ('application/json' if memory_range is not None else
+                            mimetypes.guess_type(file_path)[0] or 'application/octet-stream')
             if content_type.startswith('text/') or content_type in ('application/json', 'application/xml'):
                 content_type += '; charset=utf-8'
             self.send_header('Content-Type', content_type)
@@ -366,11 +379,11 @@ class MoonShotHandler(http.server.SimpleHTTPRequestHandler):
             remaining -= len(chunk)
         return b''.join(chunks)
 
-print(f'MoonShot viewer  →  http://localhost:{port}/index.html')
+print(f'MoonShot viewer  ->  http://localhost:{port}/index.html')
 if config_val:
-    print(f'Auto-loading     →  {idx_path}')
+    print(f'Auto-loading     ->  {idx_path}')
 else:
-    print('No idx specified  →  use the Open / Drop zone in the browser')
+    print('No idx specified  ->  use the Open / Drop zone in the browser')
 
 with ThreadingReusableTCPServer(('', port), MoonShotHandler) as srv:
     srv.serve_forever()

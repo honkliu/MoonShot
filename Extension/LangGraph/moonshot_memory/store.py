@@ -21,16 +21,19 @@ def _item(value, *, search=False):
 
 
 class MoonshotStore(BaseStore):
-    """LangGraph store backed by either native Moonshot memory implementation.
+    """LangGraph store using in-process Moonshot memory by directory.
 
+    Explicit command/address options select an optional external backend.
     Query searches are lexical, not embedding similarity. Batches preserve input
     order but are not transactions. TTL is deliberately unsupported.
     """
 
     supports_ttl = False
 
-    def __init__(self, *, command=None, address=None, timeout=30):
-        self.client = MemoryClient(command=command, address=address, timeout=timeout)
+    def __init__(self, *, directory=None, command=None, address=None, timeout=30):
+        self.client = MemoryClient(
+            directory=directory, command=command, address=address, timeout=timeout,
+        )
 
     def batch(self, ops: Iterable[Op]) -> list[Result]:
         results = []
@@ -81,6 +84,9 @@ class MoonshotStore(BaseStore):
 
     def close(self):
         self.client.close()
+
+    def read_document(self, locator):
+        return self.client.read_document(locator)
 
     def __enter__(self):
         return self

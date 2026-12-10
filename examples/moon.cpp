@@ -25,6 +25,7 @@
 #endif
 
 #include "moonshot.h"
+#include "../Extension/Memory/Source.h"
 
 #include <nlohmann/json.hpp>
 
@@ -57,6 +58,7 @@
 #  include <windows.h>
 #  include <shellapi.h>
 #  include <conio.h>
+#  include <io.h>
 #else
 #  include <arpa/inet.h>
 #  include <netdb.h>
@@ -1042,8 +1044,44 @@ static bool ParseResultReference(const std::string& line, size_t& resultNumber)
     return static_cast<unsigned long long>(resultNumber) == parsed;
 }
 
-static void PageFile(const std::string& path, const SearchOptions& options)
+static void PageText(std::istream& input)
 {
+#ifdef _WIN32
+    const bool interactive = _isatty(_fileno(stdin)) && _isatty(_fileno(stdout));
+#else
+    const bool interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+#endif
+    constexpr size_t PAGE_LINES = 20;
+    std::string line;
+    size_t linesOnPage = 0;
+    while (std::getline(input, line)) {
+        std::cout << line << "\n";
+        if (!interactive || ++linesOnPage < PAGE_LINES || input.peek() == std::char_traits<char>::eof())
+            continue;
+
+        std::cout << "-- More -- (press any key, q to quit)" << std::flush;
+        const char ch = ReadSingleKey();
+        std::cout << "\r                                      \r" << std::flush;
+        if (ch == 'q' || ch == 'Q') {
+            std::cout << "\n";
+            return;
+        }
+        linesOnPage = 0;
+    }
+}
+
+static void PageFile(const std::string& path, const SearchOptions& options, const std::string& idxPath)
+{
+    if (path.starts_with("memory:")) {
+        try {
+            const auto item = moonshot::memory::ReadSource(FsPathFromUtf8(idxPath).parent_path(), path);
+            std::istringstream input(item.dump(2));
+            PageText(input);
+        } catch (const std::exception& error) {
+            std::cout << "unable to read memory document: " << path << " (" << error.what() << ")\n";
+        }
+        return;
+    }
     if (path.starts_with(WIKI_LOCATOR_PREFIX)) {
         if (options.wikiDataPath.empty()) {
             std::cout << "wiki data root is not configured; restart with -wiki-data <root>\n";
@@ -1070,23 +1108,7 @@ static void PageFile(const std::string& path, const SearchOptions& options)
         return;
     }
 
-    constexpr size_t PAGE_LINES = 20;
-    std::string line;
-    size_t linesOnPage = 0;
-    while (std::getline(input, line)) {
-        std::cout << line << "\n";
-        if (++linesOnPage < PAGE_LINES || input.peek() == std::char_traits<char>::eof())
-            continue;
-
-        std::cout << "-- More -- (press any key, q to quit)" << std::flush;
-        const char ch = ReadSingleKey();
-        std::cout << "\r                                      \r" << std::flush;
-        if (ch == 'q' || ch == 'Q') {
-            std::cout << "\n";
-            return;
-        }
-        linesOnPage = 0;
-    }
+    PageText(input);
 }
 
 static uint64_t NextInteractiveDocId(IndexContext& ctx)
@@ -1322,7 +1344,7 @@ static int RunInteractiveSearch(const std::string& idxPath, const SearchOptions&
             } else if (lastResultPaths[resultNumber - 1].empty()) {
                 std::cout << "result " << resultNumber << " has no file path\n";
             } else {
-                PageFile(lastResultPaths[resultNumber - 1], options);
+                PageFile(lastResultPaths[resultNumber - 1], options, idxPath);
             }
             continue;
         }

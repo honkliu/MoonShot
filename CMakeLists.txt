@@ -149,12 +149,17 @@ endif()
 # -------------------------------------------------------------------------
 # Examples (always built when this is the top-level project)
 # -------------------------------------------------------------------------
+option(MOONSHOT_SERVICE_ONLY "Configure only the Shennong service and its native dependencies" OFF)
 if(CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME)
-    add_subdirectory(examples)
-    add_subdirectory(RustBlade)
+    if(NOT MOONSHOT_SERVICE_ONLY)
+        add_subdirectory(examples)
+        add_subdirectory(RustBlade)
+    endif()
     add_subdirectory(Service)
-    add_subdirectory(Test/UnitTest)
-    add_subdirectory(Tools)
+    if(NOT MOONSHOT_SERVICE_ONLY)
+        add_subdirectory(Test/UnitTest)
+        add_subdirectory(Tools)
+    endif()
 endif()
 
 # -------------------------------------------------------------------------

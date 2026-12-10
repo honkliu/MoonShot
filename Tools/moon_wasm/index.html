@@ -196,14 +196,17 @@ tr:hover td { background:#2a2d2e; cursor:pointer; }
 
 <div id="toolbar">
   <h1>&#128269; MoonShot Viewer</h1>
-  <input type="file" id="file-input" accept=".idx" class="hidden">
-  <button type="button" class="btn" onclick="document.getElementById('file-input').click()">Open .idx</button>
+  <input type="file" id="file-input" accept=".idx,.jsonl" multiple class="hidden">
+  <button type="button" class="btn" onclick="document.getElementById('file-input').click()">Open .idx + records</button>
+  <input type="file" id="originals-input" multiple class="hidden">
+  <button type="button" class="btn" onclick="document.getElementById('originals-input').click()" title="Grant browser access to records.jsonl or ordinary indexed source files">Add originals</button>
   <input id="term-filter" class="tool-input" placeholder="Filter terms…" oninput="onTermFilter(this.value)">
   <span id="status">Drop .idx or use ?idx=URL to load</span>
 </div>
 
 <div id="drop" onclick="document.getElementById('file-input').click()">
-  <h2>&#128196; Drop .idx here</h2><p>or click to open</p>
+  <h2>&#128196; Drop .idx here</h2><p>For memory indexes, select memory.idx and records.jsonl together, or use Add originals.</p>
+  <p>The browser cannot read absolute disk paths without file selection. Or run serve.py with the index path.</p>
 </div>
 
 <div id="main">
@@ -265,7 +268,8 @@ tr:hover td { background:#2a2d2e; cursor:pointer; }
 <script async src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onerror="void 0"></script>
 <script async src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js" onerror="void 0"></script>
 <script type="module">
-const BUILD_STAMP = 'v20-20260828-rust-cache';
+import { parseMemoryLocator, readSelectedOriginal } from './packed_records.js';
+const BUILD_STAMP = 'v20-20261208-packed-memory';
 const LARGE_INDEX_LIMIT = 128 * 1024 * 1024;
 const INDEX_HEADER_BYTES = 136;
 const FULL_PARSE_TERM_LIMIT = 250000;
@@ -291,8 +295,10 @@ window._wasm = { parse_index_summary, parse_index, search_index };
 window.MOONSHOT_VIEWER_BUILD = BUILD_STAMP;
 
 let G = { bytes: null, parsed: null, sc: null, localFile: null, browserIndexReady: false, vectorDocDataBytes: null, vectorPathPrefixBytes: null, indexUrl: '', indexSize: 0 };
+let selectedOriginals = [];
 const TEXT_DECODER = new TextDecoder('utf-8');
 const SEARCH_WORKER = new Worker(`./search_worker.js?${BUILD_STAMP}`, { type: 'module' });
+let SEARCH_WORKER_ERROR = null;
 let SEARCH_WORKER_REQUEST_ID = 0;
 const SEARCH_WORKER_REQUESTS = new Map();
 
@@ -305,12 +311,15 @@ SEARCH_WORKER.onmessage = event => {
 };
 
 SEARCH_WORKER.onerror = event => {
-  const error = new Error(event.message || 'Search worker failed');
+  const error = new Error((event.message || 'Search worker failed') +
+    '. Check that search_worker.js and pkg are deployed beside index.html.');
+  SEARCH_WORKER_ERROR = error;
   for (const request of SEARCH_WORKER_REQUESTS.values()) request.reject(error);
   SEARCH_WORKER_REQUESTS.clear();
 };
 
 function requestSearchWorker(message) {
+  if (SEARCH_WORKER_ERROR) return Promise.reject(SEARCH_WORKER_ERROR);
   return new Promise((resolve, reject) => {
     const id = ++SEARCH_WORKER_REQUEST_ID;
     SEARCH_WORKER_REQUESTS.set(id, { resolve, reject });
@@ -436,6 +445,7 @@ function parseWasmJson(raw, context) {
 
 // ── loading ───────────────────────────────────────────────────────────────────
 async function loadFile(file) {
+  setStatus('Reading selected index ' + file.name + '…');
   G.localFile = null;
   G.browserIndexReady = false;
   G.vectorDocDataBytes = null;
@@ -462,9 +472,7 @@ async function loadFile(file) {
     loadSummaryData(headerBytes, file.name, file.size, summaryReason(headerBytes, file.size, 'local'));
     return;
   }
-  const r = new FileReader();
-  r.onload = e => { G.localFile = null; loadData(new Uint8Array(e.target.result), file.name); };
-  r.readAsArrayBuffer(file);
+  loadData(new Uint8Array(await file.arrayBuffer()), file.name);
 }
 
 async function loadRemoteIndex(url, size) {
@@ -1125,10 +1133,29 @@ async function hydratePostingPaths(postings) {
 
 // Paths are now stored in DocData — no separate .meta file needed
 
-document.getElementById('file-input').onchange = e => { if(e.target.files[0]) loadFile(e.target.files[0]); };
+async function loadSelection(files) {
+  const indexes = files.filter(file => file.name.toLowerCase().endsWith('.idx'));
+  if (indexes.length > 1) { setStatus('Select only one .idx with its matching originals.'); return; }
+  if (indexes.length) selectedOriginals = files.filter(file => file !== indexes[0]);
+  else selectedOriginals.push(...files);
+  if (indexes.length) await loadFile(indexes[0]);
+  else setStatus(`${selectedOriginals.length} originals selected; open an index or retry the document.`);
+}
+document.getElementById('file-input').onchange = e => {
+  loadSelection(Array.from(e.target.files)).catch(error => setStatus(String(error)));
+  e.target.value = '';
+};
+document.getElementById('originals-input').onchange = e => {
+  selectedOriginals = Array.from(e.target.files);
+  setStatus(`${selectedOriginals.length} originals selected; click a document to view it.`);
+  e.target.value = '';
+};
 
 document.body.ondragover = e => e.preventDefault();
-document.body.ondrop     = e => { e.preventDefault(); if(e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]); };
+document.body.ondrop = e => {
+  e.preventDefault();
+  loadSelection(Array.from(e.dataTransfer.files)).catch(error => setStatus(String(error)));
+};
 
 // ── build full hex view ───────────────────────────────────────────────────────
 // Renders ALL bytes from offset 0 to end. Called once per file.
@@ -2132,7 +2159,7 @@ G.pathOf = function(docId) {
 };
 
 // File viewer
-window.openFile = function(path) {
+window.openFile = async function(path) {
   if (!path) return;
   const v = document.getElementById('file-viewer');
   const body = document.getElementById('file-viewer-body');
@@ -2140,11 +2167,22 @@ window.openFile = function(path) {
   body.className = '';
   body.textContent = 'Loading…';
   v.style.display = 'flex';
-  fetch('/file?path=' + encodeURIComponent(path))
-    .then(r => r.ok ? r.text() : Promise.reject(r.status))
-    .then(t => { renderFileContent(path, t); })
-    .catch(() => { body.className = ''; body.textContent =
-      `Cannot fetch file via HTTP.\nPath: ${path}\n\nTip: start the HTTP server from the directory containing the indexed files.`; });
+  try {
+    let text = await readSelectedOriginal(selectedOriginals, path);
+    if (text === null) {
+      if (parseMemoryLocator(path) && !G.indexUrl) {
+        throw new Error('Select the matching records.jsonl using Add originals. Browsers cannot read it from an absolute disk path.');
+      }
+      const response = await fetch('/file?path=' + encodeURIComponent(path));
+      if (!response.ok) throw new Error(`HTTP ${response.status}; select originals or run serve.py with the index path.`);
+      text = await response.text();
+    }
+    if (document.getElementById('file-viewer-title').textContent === path) renderFileContent(path, text);
+  } catch (error) {
+    if (document.getElementById('file-viewer-title').textContent !== path) return;
+    body.className = '';
+    body.textContent = `Cannot open original.\nPath: ${path}\n\n${error.message}`;
+  }
 };
 window.openEncodedFile = function(encodedPath) {
   openFile(decodeURIComponent(encodedPath));

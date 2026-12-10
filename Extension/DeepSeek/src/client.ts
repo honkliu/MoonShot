@@ -1,16 +1,19 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
+import { createRequire } from 'node:module';
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
 export interface ClientOptions {
+  directory?: string;
   command?: string[];
   address?: { host: string; port: number };
   timeoutMs?: number;
 }
 
 export class MemoryClient {
+  private native?: { request(request: string): Promise<string>; close(): void };
   private child?: ChildProcessWithoutNullStreams;
   private queue: Promise<unknown> = Promise.resolve();
   private pending?: { resolve: (value: string) => void; reject: (error: Error) => void };
@@ -21,10 +24,13 @@ export class MemoryClient {
     if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
       throw new Error('timeoutMs must be a positive finite number');
     }
-    if (Boolean(options.command) === Boolean(options.address)) {
-      throw new Error('provide exactly one of command or address');
+    if ([options.directory, options.command, options.address].filter((value) => value !== undefined).length !== 1) {
+      throw new Error('provide exactly one of directory, command or address');
     }
-    if (options.command) {
+    if (options.directory !== undefined) {
+      const { NativeMemory } = createRequire(import.meta.url)('../native/binding.cjs');
+      this.native = new NativeMemory(options.directory);
+    } else if (options.command) {
       if (!options.command.length) throw new Error('command must be a nonempty argument array');
       this.child = spawn(options.command[0], options.command.slice(1), { stdio: 'pipe', windowsHide: true });
       this.child.stderr.on('data', (chunk) => process.stderr.write(chunk));
@@ -67,6 +73,7 @@ export class MemoryClient {
   }
 
   private exchange(line: string): Promise<string> {
+    if (this.native) return this.native.request(line);
     const timeoutMs = this.options.timeoutMs ?? 30_000;
     if (this.options.address) {
       return new Promise((resolve, reject) => {
@@ -99,10 +106,15 @@ export class MemoryClient {
     });
   }
 
+  readDocument(locator: string, signal?: AbortSignal): Promise<Json> {
+    return this.request({ op: 'read_source', locator }, signal);
+  }
+
   async close(): Promise<void> {
     await this.queue;
     if (this.closed) return;
     this.closed = true;
+    this.native?.close();
     const child = this.child;
     if (!child || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
     await new Promise<void>((resolve) => {

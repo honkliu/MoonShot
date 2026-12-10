@@ -1,0 +1,162 @@
+"""Real-process Shennong REST, UI and MCP interoperability regressions."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+
+class ShennongMcpTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="shennong-mcp-")
+        self.root = Path(self.temp.name)
+        self.token = secrets.token_hex(32)
+        self.descriptor = self.root / "service.json"
+        self.log = (self.root / "service.log").open("w+b")
+        executable = os.environ["SHENNONG_EXECUTABLE"]
+        self.process = subprocess.Popen(
+            [executable, "--index", str(self.root / "documents.idx"), "--port", "0",
+             "--service-file", str(self.descriptor), "--token", self.token],
+            stdout=self.log, stderr=self.log,
+        )
+        self.addCleanup(self.cleanup)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                self.log.seek(0)
+                self.fail(self.log.read().decode(errors="replace"))
+            if self.descriptor.exists():
+                try:
+                    self.info = json.loads(self.descriptor.read_text())
+                    self.url = self.info["url"]
+                    if self.request("/v1/health/ready")[0] == 200:
+                        return
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.05)
+        self.fail("Shennong did not become ready")
+
+    def cleanup(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=15)
+        self.log.close()
+        self.temp.cleanup()
+
+    def request(self, path, body=None, session=None, method=None, authorized=True, headers=None):
+        values = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if authorized:
+            values["Authorization"] = "Bearer " + self.token
+        if session:
+            values["Mcp-Session-Id"] = session
+        values.update(headers or {})
+        request = urllib.request.Request(self.url + path,
+            data=None if body is None else json.dumps(body).encode(), headers=values, method=method)
+        try:
+            response = urllib.request.urlopen(request, timeout=30)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            data = response.read()
+            try:
+                data = json.loads(data)
+            except (ValueError, UnicodeDecodeError):
+                pass
+            return response.status, data, response.headers
+
+    def connect(self, path):
+        status, reply, headers = self.request(path, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": {"name": "regression", "version": "1"}}})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["result"]["protocolVersion"], "2025-03-26")
+        session = headers["Mcp-Session-Id"]
+        self.assertEqual(self.request(path, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session)[0], 202)
+        return session
+
+    def rpc(self, path, session, method, params=None):
+        status, reply, _ = self.request(path, {
+            "jsonrpc": "2.0", "id": "request", "method": method, "params": params or {}}, session)
+        self.assertEqual(status, 200)
+        return reply
+
+    def call(self, path, session, name, args=None):
+        reply = self.rpc(path, session, "tools/call", {"name": name, "arguments": args or {}})
+        self.assertNotIn("error", reply, reply)
+        self.assertFalse(reply["result"].get("isError"), reply)
+        value = reply["result"]["structuredContent"]["result"]
+        self.assertEqual(json.loads(reply["result"]["content"][0]["text"]), value)
+        return value
+
+    def test_separate_registries_same_index_and_originals(self):
+        search, memory = self.connect("/mcp"), self.connect("/memmcp")
+        tools = self.rpc("/mcp", search, "tools/list")["result"]["tools"]
+        self.assertEqual({tool["name"] for tool in tools}, {"search", "read_document", "index_info"})
+        self.assertTrue(all(tool["annotations"]["readOnlyHint"] for tool in tools))
+        memory_tools = self.rpc("/memmcp", memory, "tools/list")["result"]["tools"]
+        self.assertEqual(len(memory_tools), 7)
+        self.assertEqual(self.call("/mcp", search, "index_info")["documents"], 0)
+        self.assertEqual(self.call("/mcp", search, "search", {"query": "telescope"})["results"], [])
+        first = self.call("/memmcp", memory, "memory_put", {"key": "astronomy", "value": {"text": "Jupiter telescope"}})
+        status, result, _ = self.request("/v1/search", {"mode": "text", "query": "telescope"})
+        self.assertEqual(status, 200, result)
+        hit = result["results"][0]
+        self.assertEqual(hit["kind"], "memory")
+        original = self.call("/mcp", search, "read_document", {"document_id": hit["document_id"], "source": hit["source"]})
+        self.assertEqual(json.loads(original["content"])["value"], first["value"])
+        self.call("/memmcp", memory, "memory_put", {"key": "astronomy", "value": {"text": "Saturn observatory"}})
+        self.assertEqual(self.call("/mcp", search, "search", {"query": "telescope"})["results"], [])
+        self.assertEqual(self.call("/mcp", search, "read_document", {"document_id": hit["document_id"], "source": hit["source"]}), original)
+        self.assertEqual(self.request("/ui/")[0], 200)
+        self.assertEqual(self.request("/ui/app.js")[0], 200)
+        self.assertTrue(self.call("/memmcp", memory, "memory_delete", {"key": "astronomy"}))
+        self.assertEqual(self.call("/mcp", search, "index_info")["documents"], 0)
+        self.assertEqual(len(self.call("/memmcp", memory, "memory_history")), 3)
+
+    def test_sessions_validation_auth_and_failure_shapes(self):
+        self.assertEqual(self.request("/v1/health/ready", authorized=False)[0], 401)
+        self.assertEqual(self.request("/v1/health/ready", headers={"Origin": "https://untrusted.invalid"})[0], 403)
+        session = self.connect("/mcp")
+        self.assertEqual(self.request("/memmcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)[0], 404)
+        reply = self.rpc("/mcp", session, "tools/call", {"name": "memory_put", "arguments": {}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        reply = self.rpc("/mcp", session, "tools/call", {"name": "search", "arguments": {"query": 123}})
+        self.assertEqual(reply["error"]["code"], -32602)
+        reply = self.rpc("/mcp", session, "tools/call", {"name": "read_document", "arguments": {"document_id": "999"}})
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(self.request("/mcp", session=session)[0], 405)
+        self.assertEqual(self.request("/mcp", session=session, method="DELETE")[0], 204)
+        self.assertEqual(self.request("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)[0], 404)
+        self.assertEqual(self.request("/v1/health/ready")[0], 200)
+
+    def test_standard_sdk_streamable_http(self):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
+        async def exercise():
+            async with streamablehttp_client(self.url + "/mcp", headers={"Authorization": "Bearer " + self.token}) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    self.assertEqual({tool.name for tool in tools.tools}, {"search", "read_document", "index_info"})
+                    result = await session.call_tool("index_info", {})
+                    self.assertFalse(result.isError)
+            async with streamablehttp_client(self.url + "/memmcp", headers={"Authorization": "Bearer " + self.token}) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    result = await session.call_tool("memory_put", {"key": "sdk", "value": {"text": "SDK interoperability"}})
+                    self.assertFalse(result.isError)
+
+        asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    unittest.main()

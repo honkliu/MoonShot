@@ -1,0 +1,18 @@
+[package]
+name = "moonshot-deepseek-native"
+version = "0.1.0"
+edition = "2021"
+description = "In-process Node binding for Moonshot memory"
+
+[lib]
+crate-type = ["cdylib"]
+path = "Lib.rs"
+
+[dependencies]
+rustblade = { path = "../../.." }
+napi = { version = "3", default-features = false, features = ["napi8"] }
+napi-derive = "3"
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "2"

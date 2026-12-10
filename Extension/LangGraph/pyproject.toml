@@ -1,17 +1,21 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
 [project]
 name = "moonshot-langgraph"
 version = "0.1.0"
 description = "Moonshot-backed LangGraph memory store"
 requires-python = ">=3.10"
-dependencies = ["langgraph-checkpoint>=3,<5"]
+dependencies = ["langgraph-checkpoint>=3,<5", "mcp>=1.12,<2"]
+
+[project.scripts]
+moonshot-memory-mcp = "moonshot_memory.mcp_server:main"
 
 [project.optional-dependencies]
 test = ["langgraph>=1,<2"]
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["moonshot_memory*"]
+[tool.maturin]
+manifest-path = "../../RustBlade/src/Extension/LangGraph/Cargo.toml"
+python-source = "."
+module-name = "moonshot_memory._native"

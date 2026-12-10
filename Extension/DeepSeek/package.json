@@ -9,9 +9,12 @@
     ".": "./dist/index.js",
     "./client": "./dist/client.js"
   },
-  "files": ["dist"],
+  "files": ["dist", "native"],
+  "napi": { "binaryName": "moonshot-memory" },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build:native": "node scripts/build-native.mjs",
+    "build": "npm run build:native && tsc -p tsconfig.json",
+    "prepack": "npm run build",
     "test": "npm run build && node --test test/*.test.mjs"
   },
   "engines": { "node": ">=24" },
@@ -20,6 +23,7 @@
     "@deepseek-ai/dsh-tools": "0.2.3-alpha.3"
   },
   "devDependencies": {
+    "@napi-rs/cli": "^3.11.1",
     "@deepseek-ai/cordis": "4.2.0-alpha.2",
     "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
     "@deepseek-ai/dsh-system-prompt": "0.2.3-alpha.3",

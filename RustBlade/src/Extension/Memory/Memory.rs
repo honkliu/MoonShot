@@ -1,3 +1,7 @@
+use crate::block_table::{
+    IndexBlockTable, IndexFileHeader, INDEX_FILE_HEADER_SIZE, PATH_PREFIX_SIDECAR_BYTES,
+};
+use crate::index_serializer::IndexSerializer;
 use crate::{index_reader::ReaderDocumentIDValue, Document, IndexContext};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +17,8 @@ pub struct MemoryStore {
     _lock: File,
     log: File,
     log_path: PathBuf,
+    index_path: PathBuf,
+    sources: BTreeMap<u64, (u64, u64)>,
     items: BTreeMap<Identity, Value>,
     revision: u64,
     index: Option<IndexContext>,
@@ -193,12 +199,15 @@ impl MemoryStore {
             _lock: lock,
             log,
             log_path: directory.as_ref().join("records.jsonl"),
+            index_path: directory.as_ref().join("memory.idx"),
+            sources: BTreeMap::new(),
             items: BTreeMap::new(),
             revision: 0,
             index: None,
             indexed: Vec::new(),
             poisoned: false,
         };
+        let mut offset = 0;
         for line in bytes[..committed].split_inclusive(|b| *b == b'\n') {
             let event: Value = serde_json::from_slice(line)?;
             let revision = event
@@ -228,13 +237,126 @@ impl MemoryStore {
                 _ => return Err("invalid stored operation".into()),
             }
             store.revision = revision;
+            store
+                .sources
+                .insert(revision, (offset, line.len() as u64 - 1));
+            offset += line.len() as u64;
         }
         if committed != bytes.len() {
             store.log.set_len(committed as u64)?;
             store.log.sync_all()?;
         }
         store.log.seek(SeekFrom::End(0))?;
+        store.open_index()?;
         Ok(store)
+    }
+
+    pub fn read_source(directory: impl AsRef<Path>, locator: &str) -> Result<Value> {
+        let (offset, length) = locator
+            .strip_prefix("memory:records.jsonl#")
+            .and_then(|range| range.split_once(':'))
+            .ok_or("invalid memory source locator")?;
+        if !offset.bytes().all(|byte| byte.is_ascii_digit())
+            || !length.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err("invalid memory source range".into());
+        }
+        let offset: u64 = offset.parse()?;
+        let length: u64 = length.parse()?;
+        let mut file = File::open(directory.as_ref().join("records.jsonl"))?;
+        if length == 0
+            || offset > file.metadata()?.len()
+            || length > file.metadata()?.len() - offset
+        {
+            return Err("invalid memory source range".into());
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut record = vec![0; usize::try_from(length)?];
+        file.read_exact(&mut record)?;
+        let event: Value = serde_json::from_slice(&record)?;
+        let item = event.get("item").ok_or("source is not a memory record")?;
+        identity(item)?;
+        Ok(item.clone())
+    }
+
+    fn locator(&self, item: &Value) -> String {
+        let (offset, length) = self.sources[&item["revision"].as_u64().unwrap()];
+        format!("memory:records.jsonl#{offset}:{length}")
+    }
+
+    fn sourced(&self, item: &Value) -> Value {
+        let mut result = item.clone();
+        let (offset, length) = self.sources[&item["revision"].as_u64().unwrap()];
+        result["source"] = json!({"file":"records.jsonl", "offset":offset,
+            "length":length, "locator":self.locator(item)});
+        result
+    }
+
+    fn open_index(&mut self) -> Result<()> {
+        self.indexed = self
+            .items
+            .iter()
+            .filter(|(_, item)| item.get("index") != Some(&Value::Bool(false)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut index = IndexContext::new();
+        if self.index_path.exists()
+            && index.LoadIndex(&self.index_path.to_string_lossy()).is_ok()
+            && index.DocumentCount() == self.indexed.len() as u64
+            && self.indexed.iter().enumerate().all(|(doc_id, id)| {
+                index.GetDocPath(doc_id as u64) == self.locator(&self.items[id])
+            })
+        {
+            self.index = Some(index);
+            return Ok(());
+        }
+        self.publish_index()
+    }
+
+    fn publish_index(&mut self) -> Result<()> {
+        let result = (|| -> Result<()> {
+            self.build_index();
+            let temporary = self.index_path.with_extension("idx.tmp");
+            if self.indexed.is_empty() {
+                let end = (INDEX_FILE_HEADER_SIZE + PATH_PREFIX_SIDECAR_BYTES) as u64;
+                let header = IndexFileHeader {
+                    IFH_HeadTermEntryOffset: end,
+                    IFH_LeafTermBlockOffset: end,
+                    IFH_DocDataOffset: end,
+                    IFH_IndexBlockOffset: end,
+                    IFH_TermMphfHeaderOffset: end,
+                    IFH_TermMphfDisplacementOffset: end,
+                    IFH_TermMphfEntryOffset: end,
+                    ..Default::default()
+                };
+                IndexSerializer::Save(
+                    &header,
+                    &IndexBlockTable::new(0),
+                    &[],
+                    &IndexSerializer::EncodePathPrefixSidecar(&[]),
+                    &temporary.to_string_lossy(),
+                )?;
+            } else {
+                self.index
+                    .as_mut()
+                    .unwrap()
+                    .SaveIndex(&temporary.to_string_lossy())?;
+            }
+            OpenOptions::new()
+                .write(true)
+                .open(&temporary)?
+                .sync_all()?;
+            std::fs::rename(&temporary, &self.index_path)?;
+            let mut index = IndexContext::new();
+            index.LoadIndex(&self.index_path.to_string_lossy())?;
+            self.index = Some(index);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.poisoned = true;
+            return Err(format!("cannot publish memory index; reopen workspace: {error}").into());
+        }
+        Ok(())
     }
 
     fn validate_index(index: &Value) -> Result<()> {
@@ -252,6 +374,7 @@ impl MemoryStore {
 
     fn append(&mut self, event: &Value) -> Result<()> {
         let line = format!("{event}\n");
+        let offset = self.log.stream_position()?;
         if let Err(error) = self
             .log
             .write_all(line.as_bytes())
@@ -261,6 +384,8 @@ impl MemoryStore {
             return Err(error.into());
         }
         self.revision += 1;
+        self.sources
+            .insert(self.revision, (offset, line.len() as u64 - 1));
         self.index = None;
         Ok(())
     }
@@ -294,7 +419,7 @@ impl MemoryStore {
             }
             let doc = Document {
                 doc_id: self.indexed.len() as u64,
-                path: format!("memory:{}", item["revision"]),
+                path: self.locator(item),
                 title: id.1.clone(),
                 body: text.join("\n"),
                 ..Default::default()
@@ -345,6 +470,13 @@ impl MemoryStore {
             .and_then(Value::as_str)
             .ok_or("op must be a string")?;
         match op {
+            "read_source" => {
+                let locator = request
+                    .get("locator")
+                    .and_then(Value::as_str)
+                    .ok_or("locator must be a string")?;
+                Self::read_source(self.log_path.parent().unwrap(), locator)
+            }
             "get" => {
                 let id = identity(request)?;
                 if request.get("revision").is_some() {
@@ -358,10 +490,14 @@ impl MemoryStore {
                         .filter(|event| event["revision"].as_u64() == Some(revision))
                         .and_then(|event| event.get("item"))
                         .filter(|item| identity(item).is_ok_and(|found| found == id))
-                        .cloned()
+                        .map(|item| self.sourced(item))
                         .unwrap_or(Value::Null))
                 } else {
-                    Ok(self.items.get(&id).cloned().unwrap_or(Value::Null))
+                    Ok(self
+                        .items
+                        .get(&id)
+                        .map(|item| self.sourced(item))
+                        .unwrap_or(Value::Null))
                 }
             }
             "history" => self.history(request),
@@ -381,7 +517,8 @@ impl MemoryStore {
                 let item = json!({"namespace": id.0, "key": id.1, "value": value, "created_at": created, "updated_at": now, "revision": self.revision + 1, "index": index});
                 self.append(&json!({"op":"put", "revision":self.revision + 1, "item":item}))?;
                 self.items.insert(id, item.clone());
-                Ok(item)
+                self.publish_index()?;
+                Ok(self.sourced(&item))
             }
             "delete" => {
                 let id = identity(request)?;
@@ -389,6 +526,7 @@ impl MemoryStore {
                 if existed {
                     self.append(&json!({"op":"delete", "revision":self.revision + 1, "namespace": id.0, "key":id.1}))?;
                     self.items.remove(&id);
+                    self.publish_index()?;
                 }
                 Ok(json!(existed))
             }
@@ -459,7 +597,7 @@ impl MemoryStore {
                         skipped += 1;
                         continue;
                     }
-                    let mut found = item.clone();
+                    let mut found = self.sourced(item);
                     found["score"] = json!(score);
                     result.push(found);
                 }
@@ -502,7 +640,8 @@ impl MemoryStore {
                     .collect::<Vec<_>>()))
             }
             "info" => Ok(
-                json!({"engine":"moonshot", "records":self.items.len(), "revision":self.revision}),
+                json!({"engine":"moonshot", "records":self.items.len(), "revision":self.revision,
+                    "index_path":self.index_path, "records_path":self.log_path}),
             ),
             _ => Err(format!("unsupported operation: {op}").into()),
         }

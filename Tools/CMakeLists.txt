@@ -77,6 +77,10 @@ if(MOONSHOT_BUILD_WASM)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/moon_wasm/serve.py"
             "${MOONSHOT_CONFIG_OUTPUT_DIR}/moon_wasm/serve.py"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/moon_wasm/search_worker.js"
+                "${CMAKE_CURRENT_SOURCE_DIR}/moon_wasm/packed_records.js"
+            "${MOONSHOT_CONFIG_OUTPUT_DIR}/moon_wasm/"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/moon_wasm"
         COMMENT "Building moon_wasm (Rust → WASM viewer)"
         VERBATIM
