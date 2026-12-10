@@ -857,6 +857,21 @@ public:
         return result;
     }
 
+    std::filesystem::path MemoryAttachment(const std::string& id, const std::string& name) const
+    {
+        std::error_code error;
+        const auto directory = std::filesystem::canonical(RecordDirectory(m_IndexPath), error);
+        if (error) throw ApiError(404, "not_found", "PDF attachment not found");
+        const auto root = std::filesystem::canonical(directory / "attachments", error);
+        if (error || root != directory / "attachments")
+            throw ApiError(404, "not_found", "PDF attachment not found");
+        const auto expected = root / id / name;
+        const auto file = std::filesystem::canonical(expected, error);
+        if (error || file != expected || !std::filesystem::is_regular_file(file, error))
+            throw ApiError(404, "not_found", "PDF attachment not found");
+        return file;
+    }
+
     json GetDocument(uint64_t documentId, const std::string& source = "") const
     {
         std::lock_guard guard(m_Mutex);
@@ -1100,6 +1115,28 @@ static void ConfigureServer(httplib::Server& server,
     server.Get("/v1/health/live", [](const httplib::Request&, httplib::Response& response) {
         SetJsonResponse(response, 200, {{"status", "alive"}});
     });
+
+    server.Get(R"(/v1/memory/attachments/([0-9a-f]{32})/(part-[0-9]{2}\.pdf))",
+        [&service](const httplib::Request& request, httplib::Response& response) {
+            try {
+                const auto file = service.MemoryAttachment(request.matches[1].str(), request.matches[2].str());
+                std::error_code error;
+                const auto size = std::filesystem::file_size(file, error);
+                if (error || size > 64 * 1024 * 1024)
+                    throw ApiError(404, "not_found", "PDF attachment not found");
+                std::ifstream input(file, std::ios::binary);
+                if (!input) throw ApiError(404, "not_found", "PDF attachment not found");
+                std::string content(static_cast<size_t>(size), '\0');
+                if (!input.read(content.data(), static_cast<std::streamsize>(size))
+                    || content.find("%PDF-") >= 1024)
+                    throw ApiError(404, "not_found", "PDF attachment not found");
+                response.set_header("X-Content-Type-Options", "nosniff");
+                response.set_header("Cache-Control", "no-store");
+                response.set_content(std::move(content), "application/pdf");
+            } catch (const ApiError& error) {
+                SetErrorResponse(response, error.Status, MakeRequestId(), error.Code, error.what());
+            }
+        });
 
     server.Get("/v1/health/ready", [&service](const httplib::Request&, httplib::Response& response) {
         SetJsonResponse(response, 200, service.ReadyStatus());
