@@ -4,6 +4,20 @@
 
 ## Build and Run
 
+To build and run the Rust implementation from the repository root, without CMake:
+
+```sh
+cargo run --locked --release -p rustblade --bin shennong_rs -- --index "$HOME/moon.idx" --port 9000
+```
+
+The Rust binary serves the same browser UI, REST API, and MCP endpoints described
+below, with the web assets bundled in the binary. On macOS, Cargo uses Apple's
+command-line tools to build and link the native allocator.
+
+With the service running, start the Rust terminal client in a separate terminal:
+
+`cargo run --locked --release -p rustblade --bin shennong_cli_rs`
+
 On Debian/Ubuntu, install the Shennong HTTP/JSON development packages before configuring CMake:
 
 ```bash

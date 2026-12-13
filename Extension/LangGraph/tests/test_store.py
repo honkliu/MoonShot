@@ -186,9 +186,10 @@ class MemoryIntegrationTests(unittest.TestCase):
     def test_index_publication_failure_recovers_from_owned_originals(self):
         for binary in BACKENDS:
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as root:
-                blocked = Path(root) / "memory.idx.tmp"
                 with open_store(binary, root) as store:
                     store.put(("memory",), "record", {"text": "beforequartz"})
+                    staging = "memory.idx.staging" if (Path(root) / "memory.base.idx").exists() else "memory.idx.tmp"
+                    blocked = Path(root) / staging
                     blocked.mkdir()
                     with self.assertRaises(RuntimeError):
                         store.put(("memory",), "record", {"text": "repairquartz"})

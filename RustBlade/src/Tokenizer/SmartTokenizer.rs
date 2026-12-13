@@ -101,6 +101,8 @@ impl Default for SmartTokenizer {
 
 impl Tokenizer for SmartTokenizer {
     fn Tokenize(&self, text: &str) -> Vec<String> {
+        // The C++ tokenizer receives a null-terminated string.
+        let text = text.split('\0').next().unwrap_or_default();
         if text.is_empty() {
             return Vec::new();
         }
@@ -534,6 +536,13 @@ fn step_5(word: &mut String, r1: usize, r2: usize, original_marked_y: &[bool]) {
 #[cfg(test)]
 mod tests {
     use super::{SmartTokenizer, Tokenizer};
+
+    #[test]
+    fn stops_at_the_first_nul() {
+        let tokenizer = SmartTokenizer::new();
+        assert_eq!(tokenizer.Tokenize("telescope\0observatory"), ["telescop"]);
+        assert!(tokenizer.Tokenize("\0observatory").is_empty());
+    }
 
     #[test]
     fn segments_han_into_characters() {

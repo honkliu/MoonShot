@@ -23,6 +23,10 @@ unicode-normalization = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc             = { version = "0.1", default-features = false }
+getrandom            = "0.4"
+tiny_http            = "0.12"
+brotli               = "8"
+ureq                 = { version = "3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys          = { version = "0.59", features = ["Win32_System_Memory"] }
@@ -42,8 +46,16 @@ name = "moon_rs"
 path = "src/bin/moon.rs"
 
 [[bin]]
+name = "moon_inspect_rs"
+path = "src/bin/moon_inspect.rs"
+
+[[bin]]
 name = "shennong_rs"
 path = "src/bin/shennong.rs"
+
+[[bin]]
+name = "shennong_cli_rs"
+path = "src/bin/shennong_cli.rs"
 
 [[bin]]
 name = "moon_memory_rs"

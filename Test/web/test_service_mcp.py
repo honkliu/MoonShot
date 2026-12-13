@@ -23,12 +23,12 @@ class ShennongMcpTests(unittest.TestCase):
         self.addCleanup(self.cleanup)
         self.start_service()
 
-    def start_service(self, owned=False):
+    def start_service(self, owned=False, extra=()):
         executable = os.environ["SHENNONG_EXECUTABLE"]
         self.process = subprocess.Popen(
             [executable, "--index", str(self.root / "documents.idx"), "--port", "0",
              "--service-file", str(self.descriptor), "--token", self.token]
-            + (["--exit-on-stdin-close"] if owned else []),
+            + (["--exit-on-stdin-close"] if owned else []) + list(extra),
             stdin=subprocess.PIPE, stdout=self.log, stderr=self.log,
         )
         deadline = time.monotonic() + 30
@@ -143,6 +143,25 @@ class ShennongMcpTests(unittest.TestCase):
         self.assertEqual(self.request("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)[0], 404)
         self.assertEqual(self.request("/v1/health/ready")[0], 200)
 
+    def test_http_head_ranges_and_missing_resources(self):
+        for path, expected in (("/v1/health/ready", 200), ("/v1/documents/999", 404)):
+            with self.subTest(path=path):
+                status, body, headers = self.request(path, method="HEAD")
+                self.assertEqual((status, body, headers["Accept-Ranges"]), (expected, b"", "bytes"))
+        self.assertEqual(self.request("/v1/health/ready", headers={"Range": "bytes=bad"})[:2], (416, b""))
+        self.assertEqual(self.request("/v1/health/ready", headers={"Range": "bytes=9999-"})[:2], (416, b""))
+        self.assertEqual(self.request("/v1/health/ready", headers={"Range": "bytes=0-0"})[:2],
+                         self.request("/v1/health/ready")[:2])
+        self.assertEqual(self.request("/ui/", headers={"Accept-Encoding": "br"})[2]["Content-Encoding"], "br")
+        expected_error = {"code": "not_found", "message": "endpoint not found"}
+        status, body, _ = self.request("/v1/documents/999")
+        self.assertEqual((status, body["error"]), (404, expected_error))
+        for path in ("/mcp", "/memmcp"):
+            session = self.connect(path)
+            self.assertEqual(self.request(path, method="DELETE", session=session)[0], 204)
+            status, body, _ = self.request(path, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, session)
+            self.assertEqual((status, body["error"]), (404, expected_error))
+
     def test_standard_sdk_streamable_http(self):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
@@ -176,6 +195,60 @@ class ShennongMcpTests(unittest.TestCase):
         self.start_service()
         session = self.connect("/memmcp")
         self.assertEqual(self.call("/memmcp", session, "memory_get", {"key": "owner-lifetime"})["value"], {"text": "retained"})
+
+    @unittest.skipUnless(os.environ.get("SHENNONG_MOON_EXECUTABLE"), "requires C++ moon to build a WikiExtractor fixture")
+    def test_imported_wiki_vectors_memory_and_attachment(self):
+        self.process.stdin.close()
+        self.process.terminate()
+        self.process.wait(timeout=15)
+        index = self.root / "wiki.idx"
+        wiki = self.root / "wiki"
+        wiki.mkdir()
+        record = {"id": 12, "revid": 34, "title": "Jupiter", "url": "https://example.com/jupiter", "text": "A telescope observes Jupiter."}
+        (wiki / "wiki_00").write_text(json.dumps(record) + "\n", encoding="utf-8")
+        moon = os.environ["SHENNONG_MOON_EXECUTABLE"]
+        original = self.root / "original.idx"
+        subprocess.run([moon, "-idx", str(original), "-wiki-build", "-data", str(wiki)], check=True, capture_output=True)
+        values = [0.5] + [0.0] * 127
+        vectors = self.root / "vectors.tsv"
+        vectors.write_text("12\t" + ",".join(map(str, values)) + "\n", encoding="ascii")
+        subprocess.run([moon, "-idx", str(index), "-beir-patch-vectors", "-src-index", str(original),
+                        "-doc-vectors", str(vectors)], check=True, capture_output=True)
+        self.start_service(extra=("--index", str(index), "--wiki-data", str(wiki)))
+
+        def search(mode, **fields):
+            status, result, _ = self.request("/v1/search", {"mode": mode, **fields})
+            self.assertEqual(status, 200, result)
+            return result["results"]
+
+        hit, = search("text", query="telescope")
+        self.assertEqual((hit["kind"], hit["title"], hit["external_id"]), ("wiki", "Jupiter", "12"))
+        status, document, _ = self.request(f'/v1/documents/{hit["document_id"]}')
+        self.assertEqual(status, 200)
+        self.assertEqual((document["content"], document["revision_id"]), (record["text"], "34"))
+        self.assertEqual(search("vector", vector=values)[0]["document_id"], hit["document_id"])
+        self.assertEqual(search("hybrid", query="telescope", vector=values)[0]["document_id"], hit["document_id"])
+
+        session = self.connect("/memmcp")
+        self.call("/memmcp", session, "memory_put", {"key": "saturn", "value": {"text": "Saturn observatory"}})
+        self.assertEqual(search("text", query="observatory")[0]["kind"], "memory")
+        self.assertEqual(search("text", query="telescope")[0]["document_id"], hit["document_id"])
+        self.assertEqual(search("vector", vector=values)[0]["document_id"], hit["document_id"])
+        _, ready, _ = self.request("/v1/health/ready")
+        self.assertEqual((ready["documents"], ready["vector_count"]), (2, 1))
+
+        attachment_id = "1" * 32
+        attachments = self.root / "wiki.idx.records" / "attachments" / attachment_id
+        attachments.mkdir(parents=True)
+        payload = b"%PDF-1.4\nfixture"
+        (attachments / "part-01.pdf").write_bytes(payload)
+        route = f"/v1/memory/attachments/{attachment_id}/part-01.pdf"
+        status, contents, headers = self.request(route)
+        self.assertEqual((status, contents, headers["Content-Type"]), (200, payload, "application/pdf"))
+        status, contents, headers = self.request(route, headers={"Range": "bytes=1-3"})
+        self.assertEqual((status, contents, headers["Content-Range"]), (206, payload[1:4], f"bytes 1-3/{len(payload)}"))
+        self.assertEqual(self.request(route, authorized=False)[0], 401)
+        self.assertEqual(self.request(route.replace("part-01", "part-02"))[0], 404)
 
 
 if __name__ == "__main__":

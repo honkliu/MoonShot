@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "moon/wiki.rs"]
+mod wiki;
+
 // Rust command-line counterpart to examples/moon.cpp.
 
 use rustblade::block_table::{
@@ -45,6 +48,7 @@ struct SearchOptions {
     bge_python: String,
     bge_script: String,
     bge_model: String,
+    wiki_data: Option<PathBuf>,
 }
 
 impl Default for SearchOptions {
@@ -61,6 +65,7 @@ impl Default for SearchOptions {
             bge_python: String::new(),
             bge_script: String::new(),
             bge_model: "BAAI/bge-small-en-v1.5".into(),
+            wiki_data: None,
         }
     }
 }
@@ -662,6 +667,13 @@ fn execute_search(
         }
         for index in offset..end {
             let result = &results[index];
+            let label = wiki::preview(options.wiki_data.as_deref(), &paths[index]).map(|preview| {
+                if preview.id.is_empty() {
+                    preview.title
+                } else {
+                    format!("{} [page {}]", preview.title, preview.id)
+                }
+            });
             println!(
                 "{} {:05.2} {} {}",
                 index + 1,
@@ -670,16 +682,18 @@ fn execute_search(
                 if paths[index].is_empty() {
                     "[unknown]"
                 } else {
-                    &paths[index]
+                    label.as_deref().unwrap_or(&paths[index])
                 }
             );
         }
         if end < results.len() {
-            print!("-- press Enter for next page, q then Enter to stop --");
+            print!("-- press any key for next page, q to stop --");
             io::stdout().flush()?;
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
-            if answer.trim().eq_ignore_ascii_case("q") {
+            let key = read_single_key();
+            print!("\r                                               \r");
+            io::stdout().flush()?;
+            if matches!(key, b'q' | b'Q') {
+                println!();
                 break;
             }
         }
@@ -687,19 +701,47 @@ fn execute_search(
     Ok(paths)
 }
 
+#[cfg(windows)]
+fn read_single_key() -> u8 {
+    unsafe extern "C" {
+        fn _getch() -> std::ffi::c_int;
+    }
+    unsafe { _getch() as u8 }
+}
+
+#[cfg(unix)]
+fn read_single_key() -> u8 {
+    let mut byte = [0];
+    unsafe {
+        let mut original = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+            let _ = io::stdin().read_exact(&mut byte);
+            return byte[0];
+        }
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
+        let _ = io::stdin().read_exact(&mut byte);
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &original);
+    }
+    byte[0]
+}
+
 fn page_text(input: impl BufRead) -> io::Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let mut lines_on_page = 0usize;
-    for line in input.lines() {
+    let mut lines = input.lines().peekable();
+    while let Some(line) = lines.next() {
         println!("{}", line?);
         lines_on_page += 1;
-        if interactive && lines_on_page == 20 {
-            print!("-- More -- (Enter to continue, q then Enter to quit)");
+        if interactive && lines_on_page == 20 && lines.peek().is_some() {
+            print!("-- More -- (press any key, q to quit)");
             io::stdout().flush()?;
-            let mut answer = String::new();
-            io::stdin().read_line(&mut answer)?;
-            println!();
-            if answer.trim().eq_ignore_ascii_case("q") {
+            let key = read_single_key();
+            print!("\r                                      \r");
+            io::stdout().flush()?;
+            if matches!(key, b'q' | b'Q') {
+                println!();
                 return Ok(());
             }
             lines_on_page = 0;
@@ -708,7 +750,7 @@ fn page_text(input: impl BufRead) -> io::Result<()> {
     Ok(())
 }
 
-fn page_file(path: &str, index: &Path) -> io::Result<()> {
+fn page_file(path: &str, index: &Path, options: &SearchOptions) -> io::Result<()> {
     if path.starts_with("memory:") {
         let item = rustblade::memory::MemoryStore::read_source(
             index.parent().unwrap_or_else(|| Path::new(".")),
@@ -717,12 +759,32 @@ fn page_file(path: &str, index: &Path) -> io::Result<()> {
         .map_err(rust_error)?;
         let text = serde_json::to_string_pretty(&item).map_err(rust_error)?;
         page_text(text.as_bytes())
+    } else if path.starts_with("wiki:") {
+        if options.wiki_data.is_none() {
+            println!("wiki data root is not configured; restart with -wiki-data <root>");
+        } else if let Some(preview) = wiki::preview(options.wiki_data.as_deref(), path) {
+            println!(
+                "{}\nPage {}\n{}\n\n{}",
+                preview.title, preview.id, preview.url, preview.text
+            );
+        } else {
+            println!("unable to read wiki document: {path}");
+        }
+        Ok(())
     } else {
         page_text(BufReader::new(File::open(path)?))
     }
 }
 
 fn interactive(index: &Path, options: SearchOptions) -> io::Result<()> {
+    if let Some(root) = &options.wiki_data {
+        if !root.is_dir() {
+            return Err(io::Error::other(format!(
+                "Wiki data root is not a directory: {}",
+                root.display()
+            )));
+        }
+    }
     let load_start = Instant::now();
     let mut context = IndexContext::with_path(Some(index.to_string_lossy().into_owned()));
     let mut document_count = context.DocumentCount();
@@ -869,7 +931,7 @@ fn interactive(index: &Path, options: SearchOptions) -> io::Result<()> {
                 println!("result {number} is not available; run a search first");
             } else if last_paths[number - 1].is_empty() {
                 println!("result {number} has no file path");
-            } else if let Err(error) = page_file(&last_paths[number - 1], index) {
+            } else if let Err(error) = page_file(&last_paths[number - 1], index, &options) {
                 println!("unable to read: {} ({error})", last_paths[number - 1]);
             }
         } else if query.starts_with('/') {
@@ -882,6 +944,7 @@ fn interactive(index: &Path, options: SearchOptions) -> io::Result<()> {
 }
 
 fn usage() {
+    println!("WikiExtractor: -wiki-build -data <root> [-limit N] [-b 10000]; use -wiki-data <root> with -i or -v to preview articles.");
     println!("MoonShot document indexing and search\n\nUSAGE\n  moon [global-options] <command> [command-options]\n\nCOMMANDS\n  -file <path>              Index one file\n  -dir <path>               Index files in a directory\n  -i                        Interactive inverted-index search\n  -v                        Interactive vector search\n  -i -v                     Interactive hybrid search\n  -sample-merge             Run the base/delta/merge example\n  -beir-build               Build an index from a BEIR corpus\n  -beir-patch-vectors       Copy an index and replace vectors\n  -beir-eval                Evaluate BEIR Recall@k\n\nGLOBAL OPTIONS\n  -idx <path>               Index path (default: {})\n  -h, --help                Show this help\n\nINDEX OPTIONS\n  -ext <list>               Extensions (default: md,txt)\n  -r                        Traverse recursively\n  -b <count>                Delta batch size (default/minimum: 10000)\n  -bge                      Store BGE document vectors; never aliases TFIDF\n\nSEARCH OPTIONS\n  -bge                      Embed vector queries with BGE; never aliases TFIDF\n  -k <count>                Vector candidates (default: 1000)\n  -ef <count>               Vector efSearch (default: 1000)\n\nBGE OPTIONS\n  -bge-host <host>          Service host (default: 127.0.0.1)\n  -bge-port <port>          Service port (default: 8765)\n  -bge-sidecar              Start a Python sidecar per request\n  -bge-python <path>        Sidecar Python executable\n  -bge-script <path>        Sidecar embedding script\n  -bge-model <name>         Embedding model\n\nBEIR BUILD\n  -data <dir> [-doc-vectors <file>] [-build-vectors] [-limit N]\n\nBEIR PATCH VECTORS\n  -src-index <index> -doc-vectors <file> [-limit N]\n\nBEIR EVALUATION\n  -data <dir> [-qrels test] [-k 10,100,1000] [-streams TB]\n  [-mode bow|weakandbigram|weakandbigramboost|weakandbigramboostdoc|vector|hybrid|hybridboost|hybridboostdoc|compile]\n  [-weakand-shape flat|or|or-prune] [-query-vectors <file>] [-vector-ef N]\n  [-query-threads N] [-enqueue] [-run-out <path>] [-dump-features <path>]\n  [-no-mphf] [-leaf-cache-mb N] [-leaf-cache-match-mphf] [-limit N]\n\nENVIRONMENT\n  MOONSHOT_BLOCK_ACCESS=worker  Use dedicated block I/O workers", default_idx_path().display());
 }
 
@@ -892,6 +955,10 @@ fn parse_search_options(args: &[String]) -> io::Result<SearchOptions> {
         match args[index].as_str() {
             "-i" => options.inverted = true,
             "-v" => options.vector = true,
+            "-wiki-data" if index + 1 < args.len() => {
+                index += 1;
+                options.wiki_data = Some(PathBuf::from(&args[index]));
+            }
             "-bge" => {
                 options.bge = true;
                 options.vector = true;
@@ -1717,6 +1784,101 @@ fn print_block_stats(context: &IndexContext) {
     }
 }
 
+fn format_beir_score(value: f32) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan"
+        } else {
+            "nan"
+        }
+        .into();
+    }
+    if !value.is_finite() || value == 0.0 {
+        return value.to_string();
+    }
+    let scientific = format!("{value:.8e}");
+    let (digits, exponent) = scientific.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    if !(-4..9).contains(&exponent) {
+        let digits = digits.trim_end_matches('0').trim_end_matches('.');
+        return format!("{digits}e{exponent:+03}");
+    }
+    let places = (8 - exponent) as usize;
+    let fixed = format!("{value:.places$}");
+    if places == 0 {
+        fixed
+    } else {
+        fixed.trim_end_matches('0').trim_end_matches('.').into()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn beir_scores_preserve_significant_digits() {
+    assert_eq!(format_beir_score(0.004_414_258_5), "0.00441425852");
+    assert_eq!(format_beir_score(0.000_012_345_679), "1.23456794e-05");
+    assert_eq!(format_beir_score(1_250_000_000.0), "1.25e+09");
+}
+
+fn write_beir_run(
+    output: Option<&mut impl Write>,
+    context: &IndexContext,
+    qid: &str,
+    results: &[SearchResult],
+    mode: &str,
+) -> io::Result<()> {
+    let Some(output) = output else { return Ok(()) };
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    for (rank, result) in results.iter().enumerate() {
+        let doc_id = context.GetDocPath(result.doc_id);
+        if !doc_id.is_empty() {
+            write!(
+                output,
+                "{qid} Q0 {doc_id} {} {} moon-{mode}{newline}",
+                rank + 1,
+                format_beir_score(result.score),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_beir_direct(
+    context: &mut IndexContext,
+    tokenizer: &SmartTokenizer,
+    options: &BeirEvalOptions,
+    compile_mode: QueryCompileMode,
+    top_k: i32,
+    query: &str,
+    vector: impl FnOnce(&mut IndexContext) -> Vec<f32>,
+) -> Vec<SearchResult> {
+    if options.mode == "bow" {
+        let mut reader = build_beir_bow_reader(context, tokenizer, query, &options.streams);
+        return context.GetExecutor().Execute(reader.as_mut(), top_k);
+    }
+    let tree = if is_weak_mode(&options.mode) {
+        context.CompileWithMode(query, &options.streams, compile_mode)
+    } else if options.mode == "vector" || is_hybrid_mode(&options.mode) {
+        let mut tree = if is_hybrid_mode(&options.mode) {
+            context.CompileWithMode(query, &options.streams, compile_mode)
+        } else {
+            EvalTree::empty()
+        };
+        tree.vector_query = vector(context);
+        tree.vector_ef_search = options.vector_ef;
+        tree
+    } else {
+        let mut reader = context.GetReaderForQuery(query, &options.streams);
+        return context.GetExecutor().Execute(reader.as_mut(), top_k);
+    };
+    let vector_query =
+        (tree.HasTextQuery() && tree.HasVectorQuery()).then(|| tree.vector_query.clone());
+    let mut reader = context.GetReader(tree);
+    context
+        .GetExecutor()
+        .ExecuteWithVector(reader.as_mut(), top_k, vector_query.as_deref())
+}
+
 fn run_beir_eval(index: &Path, options: &BeirEvalOptions) -> io::Result<()> {
     if !IndexSerializer::IsValidIndex(&index.to_string_lossy()) {
         return Err(io::Error::new(
@@ -1758,26 +1920,30 @@ fn run_beir_eval(index: &Path, options: &BeirEvalOptions) -> io::Result<()> {
     } else {
         0
     };
-    let mut context = IndexContext::new();
-    if leaf_cache_bytes > 0 {
-        context.SetLeafTermCacheBytes(leaf_cache_bytes);
-    }
-    context
-        .LoadIndex(&index.to_string_lossy())
-        .map_err(rust_error)?;
-    context.SetTermMphfEnabled(!options.no_mphf);
-    context.SetDirectBlockAccessEnabled(
-        std::env::var("MOONSHOT_BLOCK_ACCESS").as_deref() != Ok("worker"),
-    );
     let compile_mode = beir_compile_mode(&options.mode);
     let parameters = *GetQueryCompileModeParameters(compile_mode);
-    context.SetQueryParameters(parameters);
     rustblade::index_search_executor::IndexSearchExecutor::SetScoringParameters(parameters);
-    context.SetWeakAndBuildMode(match options.weak_and_shape.as_str() {
-        "or" => WeakAndBuildMode::OrChildren,
-        "or-prune" => WeakAndBuildMode::OrChildrenPruned,
-        _ => WeakAndBuildMode::FlatPruned,
-    });
+    let open_index = || -> io::Result<IndexContext> {
+        let mut context = IndexContext::new();
+        if leaf_cache_bytes > 0 {
+            context.SetLeafTermCacheBytes(leaf_cache_bytes);
+        }
+        context
+            .LoadIndex(&index.to_string_lossy())
+            .map_err(rust_error)?;
+        context.SetTermMphfEnabled(!options.no_mphf);
+        context.SetDirectBlockAccessEnabled(
+            std::env::var("MOONSHOT_BLOCK_ACCESS").as_deref() != Ok("worker"),
+        );
+        context.SetQueryParameters(parameters);
+        context.SetWeakAndBuildMode(match options.weak_and_shape.as_str() {
+            "or" => WeakAndBuildMode::OrChildren,
+            "or-prune" => WeakAndBuildMode::OrChildrenPruned,
+            _ => WeakAndBuildMode::FlatPruned,
+        });
+        Ok(context)
+    };
+    let mut context = open_index()?;
     let max_k = *options.at.iter().max().unwrap();
     let mut queries = Vec::new();
     let mut missing_qrels = 0u64;
@@ -1829,10 +1995,18 @@ fn run_beir_eval(index: &Path, options: &BeirEvalOptions) -> io::Result<()> {
     let mut micro_relevant = 0u64;
     let mut evaluated = 0u64;
     let tokenizer = SmartTokenizer::new();
-    if options.query_threads > 1 && !options.use_enqueue && feature_output.is_none() {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "RustBlade does not expose a shareable independent-reader context for non-queued concurrent BEIR evaluation; use -enqueue or -query-threads 1"));
-    }
+    let vector_for = |context: &mut IndexContext, qid: &str, query: &str| {
+        query_vectors
+            .get(qid)
+            .cloned()
+            .or_else(|| {
+                query_vectors
+                    .is_empty()
+                    .then(|| context.CompileToVector(query))
+            })
+            .unwrap_or_default()
+    };
+    let parallel = options.query_threads > 1 && !options.use_enqueue && feature_output.is_none();
     if options.query_threads > 1 && options.use_enqueue && feature_output.is_none() {
         if options.mode == "bow" {
             return Err(io::Error::new(
@@ -1868,20 +2042,7 @@ fn run_beir_eval(index: &Path, options: &BeirEvalOptions) -> io::Result<()> {
         }
         for (qid, task) in tasks {
             let results = task.Wait();
-            if let Some(output) = run_output.as_mut() {
-                for (rank, result) in results.iter().enumerate() {
-                    let doc_id = context.GetDocPath(result.doc_id);
-                    if !doc_id.is_empty() {
-                        writeln!(
-                            output,
-                            "{qid} Q0 {doc_id} {} {:.9} moon-{}",
-                            rank + 1,
-                            result.score,
-                            options.mode
-                        )?;
-                    }
-                }
-            }
+            write_beir_run(run_output.as_mut(), &context, &qid, &results, &options.mode)?;
             add_recall(
                 &context,
                 &results,
@@ -1897,110 +2058,118 @@ fn run_beir_eval(index: &Path, options: &BeirEvalOptions) -> io::Result<()> {
             }
         }
     } else {
-        for (qid, query) in queries {
-            if let Some(output) = feature_output.as_mut() {
-                let tree = context.CompileWithMode(
-                    &query,
-                    &options.streams,
-                    QueryCompileMode::WeakAndBigram,
+        let mut record =
+            |context: &IndexContext, qid: &str, results: Vec<SearchResult>| -> io::Result<()> {
+                write_beir_run(run_output.as_mut(), context, qid, &results, &options.mode)?;
+                add_recall(
+                    context,
+                    &results,
+                    &qrels[qid],
+                    &options.at,
+                    &mut macro_recall,
+                    &mut micro_hits,
+                    &mut micro_relevant,
                 );
-                let rows = collect_candidate_features(&mut context, &tree);
-                write_feature_rows(output, &context, &qrels, &qid, rows)?;
                 evaluated += 1;
-                continue;
-            }
-            let vector = query_vectors
-                .get(&qid)
-                .cloned()
-                .or_else(|| {
-                    query_vectors
-                        .is_empty()
-                        .then(|| context.CompileToVector(&query))
-                })
-                .unwrap_or_default();
-            let results = if options.use_enqueue {
-                if options.mode == "bow" {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "-enqueue is supported for weakand/vector/hybrid BEIR modes only",
-                    ));
+                if evaluated.is_multiple_of(100) {
+                    println!("  BEIR evaluated {evaluated} queries");
                 }
-                let query_text = if options.mode == "vector" { "" } else { &query };
-                context
-                    .EnqueueWithMode(
-                        query_text,
-                        if options.mode == "vector" || is_hybrid_mode(&options.mode) {
-                            vector
-                        } else {
-                            Vec::new()
-                        },
-                        &options.streams,
-                        max_k as i32,
-                        compile_mode,
-                        options.vector_ef,
-                    )
-                    .Wait()
-            } else if options.mode == "bow" {
-                let mut reader =
-                    build_beir_bow_reader(&mut context, &tokenizer, &query, &options.streams);
-                context.GetExecutor().Execute(reader.as_mut(), max_k as i32)
-            } else if is_weak_mode(&options.mode) {
-                let tree = context.CompileWithMode(&query, &options.streams, compile_mode);
-                let vector_query = (tree.HasTextQuery() && tree.HasVectorQuery())
-                    .then(|| tree.vector_query.clone());
-                let mut reader = context.GetReader(tree);
-                context.GetExecutor().ExecuteWithVector(
-                    reader.as_mut(),
-                    max_k as i32,
-                    vector_query.as_deref(),
-                )
-            } else if options.mode == "vector" || is_hybrid_mode(&options.mode) {
-                let mut tree = if is_hybrid_mode(&options.mode) {
-                    context.CompileWithMode(&query, &options.streams, compile_mode)
-                } else {
-                    EvalTree::empty()
-                };
-                tree.vector_query = vector;
-                tree.vector_ef_search = options.vector_ef;
-                let vector_query = (tree.HasTextQuery() && tree.HasVectorQuery())
-                    .then(|| tree.vector_query.clone());
-                let mut reader = context.GetReader(tree);
-                context.GetExecutor().ExecuteWithVector(
-                    reader.as_mut(),
-                    max_k as i32,
-                    vector_query.as_deref(),
-                )
-            } else {
-                let mut reader = context.GetReaderForQuery(&query, &options.streams);
-                context.GetExecutor().Execute(reader.as_mut(), max_k as i32)
+                Ok(())
             };
-            if let Some(output) = run_output.as_mut() {
-                for (rank, result) in results.iter().enumerate() {
-                    let doc_id = context.GetDocPath(result.doc_id);
-                    if !doc_id.is_empty() {
-                        writeln!(
-                            output,
-                            "{qid} Q0 {doc_id} {} {:.9} moon-{}",
-                            rank + 1,
-                            result.score,
-                            options.mode
-                        )?;
-                    }
+        if parallel && !queries.is_empty() {
+            let workers = options.query_threads.min(queries.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| -> io::Result<()> {
+                let (send, receive) = std::sync::mpsc::sync_channel(workers);
+                let mut handles = Vec::new();
+                for _ in 0..workers {
+                    let (send, next, queries) = (send.clone(), &next, &queries);
+                    handles.push(scope.spawn(move || -> io::Result<()> {
+                        let mut context = open_index()?;
+                        let tokenizer = SmartTokenizer::new();
+                        loop {
+                            let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((qid, query)) = queries.get(task) else {
+                                break;
+                            };
+                            let results = evaluate_beir_direct(
+                                &mut context,
+                                &tokenizer,
+                                options,
+                                compile_mode,
+                                max_k as i32,
+                                query,
+                                |context| vector_for(context, qid, query),
+                            );
+                            if send.send((qid.as_str(), results)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    }));
                 }
+                drop(send);
+                for (qid, results) in receive {
+                    record(&context, qid, results)?;
+                }
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| io::Error::other("BEIR worker panicked"))??;
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut feature_queries = 0;
+            for (qid, query) in queries {
+                if let Some(output) = feature_output.as_mut() {
+                    let tree = context.CompileWithMode(
+                        &query,
+                        &options.streams,
+                        QueryCompileMode::WeakAndBigram,
+                    );
+                    let rows = collect_candidate_features(&mut context, &tree);
+                    write_feature_rows(output, &context, &qrels, &qid, rows)?;
+                    feature_queries += 1;
+                    continue;
+                }
+                let results = if options.use_enqueue {
+                    if options.mode == "bow" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "-enqueue is supported for weakand/vector/hybrid BEIR modes only",
+                        ));
+                    }
+                    let query_text = if options.mode == "vector" { "" } else { &query };
+                    let vector = vector_for(&mut context, &qid, &query);
+                    context
+                        .EnqueueWithMode(
+                            query_text,
+                            if options.mode == "vector" || is_hybrid_mode(&options.mode) {
+                                vector
+                            } else {
+                                Vec::new()
+                            },
+                            &options.streams,
+                            max_k as i32,
+                            compile_mode,
+                            options.vector_ef,
+                        )
+                        .Wait()
+                } else {
+                    evaluate_beir_direct(
+                        &mut context,
+                        &tokenizer,
+                        options,
+                        compile_mode,
+                        max_k as i32,
+                        &query,
+                        |context| vector_for(context, &qid, &query),
+                    )
+                };
+                record(&context, &qid, results)?;
             }
-            add_recall(
-                &context,
-                &results,
-                &qrels[&qid],
-                &options.at,
-                &mut macro_recall,
-                &mut micro_hits,
-                &mut micro_relevant,
-            );
-            evaluated += 1;
-            if evaluated.is_multiple_of(100) {
-                println!("  BEIR evaluated {evaluated} queries");
-            }
+            evaluated += feature_queries;
         }
     }
     if feature_output.is_some() {
@@ -2189,6 +2358,7 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         "-sample-merge" => sample_merge(&args),
+        "-wiki-build" => wiki::build(&index_path_value, &args),
         "-beir-build" => run_beir_build(&index_path_value, &parse_beir_build_options(&args)?),
         "-beir-patch-vectors" => {
             run_beir_patch_vectors(&index_path_value, &parse_beir_patch_options(&args)?)

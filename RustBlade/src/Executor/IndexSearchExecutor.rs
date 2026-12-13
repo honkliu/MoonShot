@@ -7,15 +7,20 @@ use std::sync::{OnceLock, RwLock};
 
 use crate::block_table::{DocDataDecodeScore, DocDataEntry, DOC_VECTOR_DIM};
 use crate::eval_expression::{kWeakAndBigramParameters, QueryCompileModeParameters};
-use crate::index_reader::{IndexReader, MakeReaderDocumentID};
+use crate::index_reader::{IndexReader, MakeReaderDocumentID, ReaderDocumentIDValue};
 use crate::search_result::SearchResult;
 
 pub trait SearchExecutionContext {
     fn GetDocDataEntry(&self, docId: u64) -> Option<&DocDataEntry>;
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct ScoreKey(f32);
+impl PartialEq for ScoreKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
 impl Eq for ScoreKey {}
 impl PartialOrd for ScoreKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -24,17 +29,18 @@ impl PartialOrd for ScoreKey {
 }
 impl Ord for ScoreKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.partial_cmp(&other.0).unwrap_or(Ordering::Equal)
+        self.0
+            .partial_cmp(&other.0)
+            .unwrap_or_else(|| other.0.is_nan().cmp(&self.0.is_nan()))
     }
 }
 
 struct HeapEntry {
-    score: ScoreKey,
     result: SearchResult,
 }
 impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.score == other.score
+        self.cmp(other) == Ordering::Equal
     }
 }
 impl Eq for HeapEntry {}
@@ -45,8 +51,14 @@ impl PartialOrd for HeapEntry {
 }
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.score.cmp(&other.score)
+        compare_results(&self.result, &other.result).reverse()
     }
+}
+
+fn compare_results(a: &SearchResult, b: &SearchResult) -> Ordering {
+    ScoreKey(b.score)
+        .cmp(&ScoreKey(a.score))
+        .then_with(|| ReaderDocumentIDValue(a.doc_id).cmp(&ReaderDocumentIDValue(b.doc_id)))
 }
 
 pub struct IndexSearchExecutor<'a> {
@@ -98,16 +110,10 @@ impl<'a> IndexSearchExecutor<'a> {
 
             if let Some(limit) = limit {
                 if heap.len() < limit {
-                    heap.push(Reverse(HeapEntry {
-                        score: ScoreKey(score),
-                        result,
-                    }));
-                } else if score > heap.peek().unwrap().0.result.score {
+                    heap.push(Reverse(HeapEntry { result }));
+                } else if compare_results(&result, &heap.peek().unwrap().0.result).is_lt() {
                     heap.pop();
-                    heap.push(Reverse(HeapEntry {
-                        score: ScoreKey(score),
-                        result,
-                    }));
+                    heap.push(Reverse(HeapEntry { result }));
                 }
             } else {
                 results.push(result);
@@ -156,16 +162,10 @@ impl<'a> IndexSearchExecutor<'a> {
 
             if let Some(limit) = limit {
                 if heap.len() < limit {
-                    heap.push(Reverse(HeapEntry {
-                        score: ScoreKey(score),
-                        result,
-                    }));
-                } else if score > heap.peek().unwrap().0.result.score {
+                    heap.push(Reverse(HeapEntry { result }));
+                } else if compare_results(&result, &heap.peek().unwrap().0.result).is_lt() {
                     heap.pop();
-                    heap.push(Reverse(HeapEntry {
-                        score: ScoreKey(score),
-                        result,
-                    }));
+                    heap.push(Reverse(HeapEntry { result }));
                 }
             } else {
                 results.push(result);
@@ -187,15 +187,7 @@ impl<'a> IndexSearchExecutor<'a> {
     }
 
     fn SortAndTruncate(results: &mut Vec<SearchResult>, limit: Option<usize>) {
-        results.sort_by(|a, b| {
-            if a.score > b.score {
-                Ordering::Less
-            } else if b.score > a.score {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        });
+        results.sort_by(compare_results);
         if let Some(limit) = limit {
             if results.len() > limit {
                 results.truncate(limit);
