@@ -53,7 +53,9 @@ class FileAccess {
 		HANDLE m_FileHandle = INVALID_HANDLE_VALUE;
 #else
 		int m_FileHandle = -1;
+#if defined(__linux__)
 		FileAccessIoUring* m_IoUring = nullptr;
+#endif
 #endif
 		std::atomic<uint64_t> m_Position{0};
 		char * m_FileName = nullptr;

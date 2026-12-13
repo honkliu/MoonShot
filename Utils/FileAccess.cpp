@@ -209,7 +209,6 @@ FileAccess::FileAccess(const char * fileName)
     m_FileHandle = INVALID_HANDLE_VALUE;
 #else
     m_FileHandle = -1;
-    m_IoUring = nullptr;
 #endif
 }
 
@@ -359,7 +358,9 @@ bool FileAccess::ReadBlock(uint32_t block_seq, void* buffer, size_t block_size,
     off_t position = static_cast<off_t>(base_byte_offset)
                    + static_cast<off_t>(block_seq) * static_cast<off_t>(block_size);
 
+#if defined(__linux__)
     ++g_PreadFallbackReads;
+#endif
     ssize_t bytesRead = pread(m_FileHandle, buffer, block_size, position);
     return bytesRead == static_cast<ssize_t>(block_size);
 #endif
@@ -431,7 +432,9 @@ FileAccess::~FileAccess()
     if (m_FileHandle != -1) {
         close(m_FileHandle);
     }
+#if defined(__linux__)
     delete m_IoUring;
     m_IoUring = nullptr;
+#endif
 #endif
 }

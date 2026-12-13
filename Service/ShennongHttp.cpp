@@ -9,6 +9,7 @@
 #  include <cerrno>
 #  include <fcntl.h>
 #  include <netinet/in.h>
+#  include <sys/select.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
 #endif
@@ -260,7 +261,7 @@ static bool WaitForSocket(socket_t socket, bool writable, EmbeddingDeadline dead
     FD_SET(socket, &descriptors);
     timeval timeout{
         static_cast<long>(remaining.count() / 1000000),
-        static_cast<long>(remaining.count() % 1000000),
+        static_cast<decltype(timeval::tv_usec)>(remaining.count() % 1000000),
     };
     return select(static_cast<int>(socket + 1),
                   writable ? nullptr : &descriptors,

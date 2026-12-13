@@ -21,9 +21,9 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
 #endif
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
 #endif
 #include "../Utils/FileAccess.h"
 #include "ElementFilter.h"
