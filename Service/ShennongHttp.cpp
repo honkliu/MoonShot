@@ -746,7 +746,7 @@ public:
                 squaredNorm += static_cast<double>(component) * component;
             if (!(squaredNorm > 0.0) || !std::isfinite(squaredNorm))
                 throw ApiError(422, "invalid_vector", "vector must have a finite non-zero magnitude");
-            if (dimension == 0 || context.VectorCount() == 0)
+            if (dimension == 0 || (request.Mode == SearchMode::Vector && context.VectorCount() == 0))
                 throw ApiError(503, "vector_search_unavailable", "the loaded index has no vector index");
         }
 

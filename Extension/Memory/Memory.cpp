@@ -356,7 +356,6 @@ struct MemoryStore::Impl {
         }
         memoryFirstDocument = baseFirstDocument + baseDocuments;
         ReconcileIndex();
-        { NativeDiagnostics diagnostics; index->VectorSearch({}, 0); }
     }
 
     // A delta that continues the main index stays live. A delta already
@@ -518,7 +517,6 @@ struct MemoryStore::Impl {
                 RemoveTemporaries();
             }
             index = LoadNativeIndex(indexPath, true);
-            { NativeDiagnostics diagnostics; index->VectorSearch({}, 0); }
             for (const auto& id : batch) {
                 activeSlots[id] = indexed.size();
                 indexed.push_back(id);
