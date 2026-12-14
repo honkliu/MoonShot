@@ -143,6 +143,33 @@ class ShennongMcpTests(unittest.TestCase):
         self.assertEqual(self.request("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)[0], 404)
         self.assertEqual(self.request("/v1/health/ready")[0], 200)
 
+    def test_tombstones_are_filtered_before_pagination(self):
+        memory = self.connect("/memmcp")
+        for i in range(8):
+            self.call("/memmcp", memory, "memory_put", {"key": f"item-{i}", "value": {"text": "quartzshared"}})
+        self.assertEqual(self.request("/v1/search", {"mode": "text", "query": "quartzshared", "limit": 20})[1]["returned"], 8)
+        for i in range(6):
+            self.call("/memmcp", memory, "memory_delete", {"key": f"item-{i}"})
+        found = []
+        for offset in range(2):
+            status, result, _ = self.request("/v1/search", {"mode": "text", "query": "quartzshared", "limit": 1, "offset": offset})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["returned"], 1)
+            self.assertEqual(result["has_more"], offset == 0)
+            found.append(result["results"][0]["title"])
+        self.assertEqual(set(found), {"item-6", "item-7"})
+        vector = [1.0] + [0.0] * 127
+        for offset in range(2):
+            status, result, _ = self.request("/v1/search", {"mode": "vector", "vector": vector,
+                "limit": 1, "offset": offset, "ef_search": offset + 2})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["returned"], 1)
+            self.assertEqual(result["has_more"], offset == 0)
+            self.assertIn(result["results"][0]["title"], {"item-6", "item-7"})
+        memories = self.call("/memmcp", memory, "memory_search", {"query": "quartzshared", "limit": 1, "offset": 1})
+        self.assertEqual(len(memories), 1)
+        self.assertIn(memories[0]["key"], {"item-6", "item-7"})
+
     def test_http_head_ranges_and_missing_resources(self):
         for path, expected in (("/v1/health/ready", 200), ("/v1/documents/999", 404)):
             with self.subTest(path=path):

@@ -171,5 +171,55 @@ class CliParityTests(unittest.TestCase):
                             process.wait(timeout=15)
 
 
+@unittest.skipUnless(os.environ.get("MEMORY_CPP") and os.environ.get("MEMORY_RUST"),
+                     "requires both memory implementations")
+class MemoryIncrementalParityTests(unittest.TestCase):
+    def test_alternating_writers_share_incremental_index(self):
+        with tempfile.TemporaryDirectory(prefix="memory-incremental-parity-") as temp:
+            workspace = Path(temp)
+            index = workspace / "memory.idx"
+
+            def execute(engine, *requests):
+                result = subprocess.run([os.environ[engine], str(workspace)],
+                    input="".join(json.dumps(request) + "\n" for request in requests),
+                    capture_output=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                replies = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertEqual(len(replies), len(requests), result.stdout)
+                self.assertTrue(all(reply["ok"] for reply in replies), replies)
+                return [reply["result"] for reply in replies]
+
+            def put(key, text):
+                return {"op": "put", "namespace": ["one"], "key": key, "value": {"text": text}}
+
+            def search(text):
+                return {"op": "search", "namespace": ["one"], "query": text}
+
+            first, = execute("MEMORY_CPP", put("z-first", "firstzircon"))
+            initial_index = index.read_bytes()
+            original_time = index.stat().st_mtime_ns
+            execute("MEMORY_RUST", {"op": "info"})
+            self.assertEqual(index.stat().st_mtime_ns, original_time)
+            execute("MEMORY_RUST", put("a-second", "secondzircon"))
+            self.assertEqual(index.read_bytes(), initial_index)
+            first_hits, second_hits = execute("MEMORY_CPP", search("firstzircon"), search("secondzircon"))
+            self.assertEqual(first_hits[0]["source"]["locator"], first["source"]["locator"])
+            self.assertEqual(len(second_hits), 1)
+            execute("MEMORY_CPP", put("third", "thirdzircon"))
+            indexed_bytes = index.read_bytes()
+            execute("MEMORY_RUST", put("z-first", "updatedzircon"))
+            self.assertEqual(index.read_bytes(), indexed_bytes)
+            old, updated, third = execute("MEMORY_CPP", search("firstzircon"), search("updatedzircon"), search("thirdzircon"))
+            self.assertEqual((len(old), len(updated), len(third)), (0, 1, 1))
+            indexed_bytes = index.read_bytes()
+            execute("MEMORY_CPP", {"op": "delete", "namespace": ["one"], "key": "z-first"})
+            self.assertEqual(index.read_bytes(), indexed_bytes)
+            updated, second = execute("MEMORY_RUST", search("updatedzircon"), search("secondzircon"))
+            self.assertEqual((len(updated), len(second)), (0, 1))
+            execute("MEMORY_RUST", put("z-first", "transientzircon"), put("z-first", "finalzircon"))
+            transient, final = execute("MEMORY_CPP", search("transientzircon"), search("finalzircon"))
+            self.assertEqual((len(transient), len(final)), (0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -168,7 +168,10 @@ pub(super) fn document_id(text: &str) -> ApiResult<u64> {
 impl SearchService {
     pub fn ready(&mut self) -> ApiResult<Value> {
         let documents = self.memory.active_document_count();
-        let ctx = self.memory.context().map_err(ApiError::internal)?;
+        let ctx = self
+            .memory
+            .published_context()
+            .map_err(ApiError::internal)?;
         Ok(json!({
             "status":"ready", "index":self.index_path, "documents":documents, "avg_doc_len":ctx.AvgDocLen(),
             "vector_count":ctx.VectorCount(), "vector_dim":ctx.VectorDimension(), "wiki_data_configured":self.wiki.is_some(),
@@ -317,7 +320,7 @@ impl SearchService {
                 ));
             }
         }
-        let count = ctx.DocumentCount() as usize;
+        let count = self.memory.physical_document_count() as usize;
         let mut window = count.min(needed);
         let hits = loop {
             let top = i32::try_from(window).map_err(|_| {
@@ -336,7 +339,7 @@ impl SearchService {
                     &streams,
                     top,
                     QueryCompileMode::WeakAndBigramBoostForDoc,
-                    ef,
+                    if mode == "vector" { ef.max(window) } else { ef },
                 )
                 .Wait();
             let returned = hits.len();

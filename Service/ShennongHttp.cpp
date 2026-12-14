@@ -760,7 +760,7 @@ public:
                 throw ApiError(422, "result_window_too_large", "requested result window is too large");
             auto task = context.Enqueue(query.c_str(), request.Vector, request.Streams.c_str(),
                                         static_cast<int>(window), QueryCompileMode::WeakAndBigramBoostForDoc,
-                                        request.EfSearch);
+                                        request.Mode == SearchMode::Vector ? std::max(request.EfSearch, window) : request.EfSearch);
             results = task.Wait();
             const auto returned = results.size();
             std::erase_if(results, [&](const auto& hit) {
@@ -813,7 +813,7 @@ public:
     json ReadyStatus() const
     {
         std::lock_guard guard(m_Mutex);
-        auto& context = m_Memory.Context();
+        const auto& context = m_Memory.PublishedContext();
         const IndexFileHeader& header = context.GetIndexFileHeader();
         return {
             {"status", "ready"},

@@ -19,3 +19,5 @@ tmp_20file_validation/
 tmp_*/
 test_*.bin
 build-no-wasm-check
+target/
+__pycache__/

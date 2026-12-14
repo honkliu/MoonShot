@@ -26,8 +26,11 @@ public:
 
     // Query-only context: the host serializes access, including readers/tasks,
     // against MemoryStore mutations and must not write through the context.
-    // Native references expire on mutation; copied source locators remain stable.
+    // Context() publishes pending records into the memory delta and can
+    // invalidate prior references; copied source locators remain stable.
     IndexContext& Context();
+    // Currently published main+delta index without publishing pending records.
+    const IndexContext& PublishedContext() const;
     bool IsActiveDocument(uint64_t docId) const;
     uint64_t ActiveDocumentCount() const;
     std::string DocumentSource(uint64_t docId) const;

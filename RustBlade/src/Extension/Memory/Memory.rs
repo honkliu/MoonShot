@@ -23,16 +23,23 @@ pub struct MemoryStore {
     items: BTreeMap<Identity, Value>,
     revision: u64,
     index: Option<IndexContext>,
-    indexed: Vec<Identity>,
-    base: Option<BaseIndex>,
+    indexed: Vec<Option<Identity>>,
+    active_slots: BTreeMap<Identity, usize>,
+    pending: BTreeSet<Identity>,
+    original_first: u64,
+    original_slots: u64,
+    original_active: u64,
+    delta_documents: u64,
+    delta_limit: u64,
     poisoned: bool,
 }
 
-struct BaseIndex {
-    path: PathBuf,
-    first: u64,
-    slots: u64,
-    active: u64,
+fn delta_limit() -> u64 {
+    std::env::var("MOONSHOT_MEMORY_DELTA_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(1024)
 }
 
 fn delta_path(path: &Path) -> PathBuf {
@@ -87,6 +94,24 @@ fn publish_file(staging: &Path, path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path.parent().unwrap())?.sync_all()?;
     Ok(())
+}
+
+fn load_index(path: &Path, load_delta: bool) -> Result<IndexContext> {
+    let mut index = IndexContext::with_path_and_load_delta(None, load_delta);
+    index.LoadIndex(&path.to_string_lossy())?;
+    Ok(index)
+}
+
+fn staging_path(path: &Path) -> PathBuf {
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".staging");
+    PathBuf::from(staging)
+}
+
+fn merge_input_path(path: &Path) -> PathBuf {
+    let mut input = path.as_os_str().to_owned();
+    input.push(".merge-input");
+    PathBuf::from(input)
 }
 
 fn namespace(value: &Value, field: &str) -> Result<Vec<String>> {
@@ -275,7 +300,13 @@ impl MemoryStore {
             revision: 0,
             index: None,
             indexed: Vec::new(),
-            base: None,
+            active_slots: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            original_first: 0,
+            original_slots: 0,
+            original_active: 0,
+            delta_documents: 0,
+            delta_limit: delta_limit(),
             poisoned: false,
         };
         let mut offset = 0;
@@ -318,7 +349,7 @@ impl MemoryStore {
             store.log.sync_all()?;
         }
         store.log.seek(SeekFrom::End(0))?;
-        store.open_index(directory)?;
+        store.open_index()?;
         Ok(store)
     }
 
@@ -363,76 +394,363 @@ impl MemoryStore {
         result
     }
 
-    fn open_index(&mut self, directory: &Path) -> Result<()> {
-        let path = directory.join("memory.base.idx");
-        if path == self.index_path || delta_path(&path) == self.index_path {
-            return Err("index path conflicts with the memory base index".into());
+    fn reset_index_state(&mut self) {
+        self.index = None;
+        self.original_first = 0;
+        self.original_slots = 0;
+        self.original_active = 0;
+        self.delta_documents = 0;
+        self.indexed.clear();
+        self.active_slots.clear();
+        self.pending.clear();
+    }
+
+    fn remove_temporaries(&self) {
+        let merge_input = merge_input_path(&self.index_path);
+        let merge_delta = delta_path(&merge_input);
+        for path in [
+            staging_path(&self.index_path),
+            staging_path(&delta_path(&self.index_path)),
+            staging_path(&merge_delta),
+            merge_delta,
+            merge_input,
+        ] {
+            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
         }
-        if !path.exists() {
-            let staging = path.with_extension("idx.staging");
-            if self.index_path.exists() {
-                let mut original = IndexContext::new();
-                original.LoadIndex(&self.index_path.to_string_lossy())?;
-                if original.HasDelta() && original.DocumentCount() != 0 {
-                    original.Merge(&staging.to_string_lossy())?;
-                } else {
-                    let source = if original.HasDelta() {
-                        delta_path(&self.index_path)
-                    } else {
-                        self.index_path.clone()
-                    };
-                    std::fs::copy(source, &staging)?;
-                }
-            } else {
-                save_empty(&staging)?;
-            }
-            publish_file(&staging, &path)?;
+    }
+
+    fn open_index(&mut self) -> Result<()> {
+        if !self.index_path.exists() {
+            let staging = staging_path(&self.index_path);
+            save_empty(&staging)?;
+            publish_file(&staging, &self.index_path)?;
         }
-        let mut base = IndexContext::with_path_and_load_delta(None, false);
-        base.LoadIndex(&path.to_string_lossy())?;
-        let slots = base.DocumentCount();
-        let first = base
+        self.recover_delta()?;
+        self.remove_temporaries();
+        let mut index = load_index(&self.index_path, true)?;
+        self.delta_documents = index
+            .GetDeltaContext()
+            .map_or(0, |delta| delta.DocumentCount());
+        self.index = Some(index);
+        let index = self.index.as_ref().unwrap();
+        self.original_first = index
             .RawDocData()
             .get(..4)
             .map_or(0, |id| u32::from_le_bytes(id.try_into().unwrap()) as u64);
-        let active = (first..first + slots)
-            .filter(|&id| {
-                base.GetDocDataEntry(id).is_some() && !base.GetDocPath(id).starts_with("memory:")
-            })
-            .count() as u64;
-        self.base = Some(BaseIndex {
-            path,
-            first,
-            slots,
-            active,
-        });
-        remove_if_present(&delta_path(&self.index_path))?;
-        self.publish_index()
+        while self.original_slots < index.DocumentCount() {
+            let id = self.original_first + self.original_slots;
+            if index.GetDocPath(id).starts_with("memory:records.jsonl#") {
+                break;
+            }
+            if index.GetDocDataEntry(id).is_some() {
+                self.original_active += 1;
+            }
+            self.original_slots += 1;
+        }
+        self.reconcile_index();
+        self.index
+            .as_mut()
+            .unwrap()
+            .VectorSearch(&[], 0, crate::VectorMetric::Cosine, 0);
+        Ok(())
+    }
+
+    // A delta that continues the main index stays live. A delta already
+    // contained in the main index is left over from an interrupted merge.
+    fn recover_delta(&self) -> Result<()> {
+        let delta_path = delta_path(&self.index_path);
+        if !delta_path.exists() {
+            return Ok(());
+        }
+        let delta = load_index(&delta_path, false)?;
+        let Some(first) = delta
+            .RawDocData()
+            .get(..4)
+            .map(|id| u32::from_le_bytes(id.try_into().unwrap()) as u64)
+        else {
+            drop(delta);
+            return remove_if_present(&delta_path).map_err(Into::into);
+        };
+        let base = load_index(&self.index_path, false)?;
+        let count = base.DocumentCount();
+        let end = first + delta.DocumentCount();
+        if first < count {
+            if end > count {
+                return Err("memory delta overlaps index".into());
+            }
+            for id in first..end {
+                let path = delta.GetDocPath(id);
+                if !path.starts_with("memory:records.jsonl#") || base.GetDocPath(id) != path {
+                    return Err("memory delta conflicts with index".into());
+                }
+            }
+            drop(base);
+            drop(delta);
+            return remove_if_present(&delta_path).map_err(Into::into);
+        }
+        if first != count {
+            return Err("memory delta is not contiguous".into());
+        }
+        let memory_only =
+            (first..end).all(|id| delta.GetDocPath(id).starts_with("memory:records.jsonl#"));
+        if count > 0 && memory_only {
+            return Ok(());
+        }
+        drop(base);
+        drop(delta);
+        let staging = staging_path(&self.index_path);
+        if count == 0 {
+            std::fs::copy(&delta_path, &staging)?;
+        } else {
+            // A delta written by another Moon tool is folded in once, so the
+            // live delta only ever contains memory records rebuildable from the log.
+            let mut both = load_index(&self.index_path, true)?;
+            if !both.HasDelta() {
+                return Err("cannot merge existing index delta".into());
+            }
+            both.Merge(&staging.to_string_lossy())?;
+        }
+        publish_file(&staging, &self.index_path)?;
+        remove_if_present(&delta_path).map_err(Into::into)
+    }
+
+    fn reconcile_index(&mut self) {
+        let index = self.index.as_ref().unwrap();
+        let mut missing = BTreeMap::new();
+        for (id, item) in &self.items {
+            if item.get("index") != Some(&Value::Bool(false)) {
+                missing.insert(self.locator(item), id.clone());
+            }
+        }
+        self.indexed.clear();
+        self.active_slots.clear();
+        self.pending.clear();
+        let count = index.DocumentCount() + self.delta_documents - self.original_slots;
+        for slot in 0..count {
+            let id = missing.remove(&index.GetDocPath(self.memory_first() + slot));
+            if let Some(id) = &id {
+                self.active_slots.insert(id.clone(), self.indexed.len());
+            }
+            self.indexed.push(id);
+        }
+        self.pending.extend(missing.into_values());
+    }
+
+    fn invalidate(&mut self, id: &Identity) {
+        self.pending.remove(id);
+        if let Some(slot) = self.active_slots.remove(id) {
+            self.indexed[slot] = None;
+        }
+    }
+
+    fn by_revision(&self, ids: &mut [Identity]) {
+        ids.sort_by_key(|id| self.items[id]["revision"].as_u64().unwrap());
+    }
+
+    // Rebuilds the existing delta (same docIDs, read back from the log) plus
+    // the pending records, so the delta never needs Moon-side appends.
+    fn build_delta(&self, first: u64, existing: u64, batch: &[Identity]) -> Result<IndexContext> {
+        let index = self.index.as_ref().unwrap();
+        let directory = self.log_path.parent().unwrap();
+        let vectors = self.original_slots == 0;
+        let mut writer = IndexContext::new();
+        for doc_id in first..first + existing {
+            let item = Self::read_source(directory, &index.GetDocPath(doc_id))?;
+            writer.AddDocument(
+                &self.memory_document(&identity(&item)?, &item, doc_id),
+                vectors,
+            );
+        }
+        for (slot, id) in batch.iter().enumerate() {
+            let doc_id = (first + existing)
+                .checked_add(slot as u64)
+                .filter(|id| *id <= u32::MAX as u64)
+                .ok_or("too many indexed documents")?;
+            writer.AddDocument(&self.memory_document(id, &self.items[id], doc_id), vectors);
+        }
+        Ok(writer)
+    }
+
+    fn recover(&mut self) {
+        self.remove_temporaries();
+        self.reset_index_state();
+        if self.open_index().is_err() {
+            self.poisoned = true;
+        }
+    }
+
+    fn flush_pending(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut batch: Vec<_> = self.pending.iter().cloned().collect();
+        self.by_revision(&mut batch);
+        let result = (|| -> Result<()> {
+            let main_count = self.index.as_ref().unwrap().DocumentCount();
+            let delta_first = self.original_first + main_count;
+            let delta_count = self.delta_documents;
+            let mut writer = self.build_delta(delta_first, delta_count, &batch)?;
+            if main_count == 0 {
+                let staging = staging_path(&self.index_path);
+                writer.SaveIndex(&staging.to_string_lossy())?;
+                drop(writer);
+                self.index = None;
+                publish_file(&staging, &self.index_path)?;
+            } else if delta_count + (batch.len() as u64) < self.delta_limit {
+                let delta = delta_path(&self.index_path);
+                let staging = staging_path(&delta);
+                writer.SaveIndex(&staging.to_string_lossy())?;
+                drop(writer);
+                self.index = None;
+                publish_file(&staging, &delta)?;
+            } else {
+                let merge_input = merge_input_path(&self.index_path);
+                let merge_delta = delta_path(&merge_input);
+                let delta_staging = staging_path(&merge_delta);
+                let staging = staging_path(&self.index_path);
+                self.index = None;
+                self.remove_temporaries();
+                if std::fs::hard_link(&self.index_path, &merge_input).is_err() {
+                    std::fs::copy(&self.index_path, &merge_input)?;
+                }
+                writer.SaveIndex(&delta_staging.to_string_lossy())?;
+                drop(writer);
+                publish_file(&delta_staging, &merge_delta)?;
+                let mut both = load_index(&merge_input, true)?;
+                if !both.HasDelta() {
+                    return Err("cannot merge memory delta".into());
+                }
+                both.Merge(&staging.to_string_lossy())?;
+                drop(both);
+                // A crash before the old delta is removed leaves a delta already
+                // contained in the main index; recover_delta discards it.
+                publish_file(&staging, &self.index_path)?;
+                remove_if_present(&delta_path(&self.index_path))?;
+                self.remove_temporaries();
+            }
+            let mut index = load_index(&self.index_path, true)?;
+            self.delta_documents = index
+                .GetDeltaContext()
+                .map_or(0, |delta| delta.DocumentCount());
+            index.VectorSearch(&[], 0, crate::VectorMetric::Cosine, 0);
+            self.index = Some(index);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.recover();
+            return Err(error);
+        }
+        for id in batch {
+            self.active_slots.insert(id.clone(), self.indexed.len());
+            self.indexed.push(Some(id));
+        }
+        self.pending.clear();
+        Ok(())
+    }
+
+    // Renumbers active memory documents from zero; only for memory-only indexes.
+    fn compact(&mut self) -> Result<Value> {
+        if self.original_slots > 0 {
+            return Err("compact requires an index that contains only memory records".into());
+        }
+        let before = self.physical_document_count();
+        let mut live: Vec<_> = self
+            .items
+            .iter()
+            .filter(|(_, item)| item.get("index") != Some(&Value::Bool(false)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.by_revision(&mut live);
+        let result = (|| -> Result<()> {
+            let staging = staging_path(&self.index_path);
+            if live.is_empty() {
+                save_empty(&staging)?;
+            } else {
+                let mut writer = IndexContext::new();
+                for (doc_id, id) in live.iter().enumerate() {
+                    writer.AddDocument(
+                        &self.memory_document(id, &self.items[id], doc_id as u64),
+                        true,
+                    );
+                }
+                writer.SaveIndex(&staging.to_string_lossy())?;
+            }
+            self.index = None;
+            // Remove the delta first: a crash before publishing leaves the old
+            // main index, whose missing records are then requeued as pending.
+            remove_if_present(&delta_path(&self.index_path))?;
+            publish_file(&staging, &self.index_path)?;
+            self.reset_index_state();
+            self.open_index()
+        })();
+        if let Err(error) = result {
+            self.recover();
+            return Err(error);
+        }
+        Ok(
+            json!({"physical_documents_before": before, "physical_documents": self.physical_document_count()}),
+        )
+    }
+
+    fn index_stats(&self) -> Value {
+        let main = self.index.as_ref().map_or(0, IndexContext::DocumentCount);
+        let active = self.active_slots.len() as u64;
+        json!({
+            "main_documents": main,
+            "delta_documents": self.delta_documents,
+            "physical_documents": main + self.delta_documents,
+            "original_documents": self.original_active,
+            "active_memory_documents": active,
+            "inactive_memory_documents": self.indexed.len() as u64 - active,
+            "pending_memory_documents": self.pending.len() as u64,
+            "delta_limit": self.delta_limit,
+        })
     }
 
     fn memory_first(&self) -> u64 {
-        self.base.as_ref().map_or(0, |base| base.first + base.slots)
+        self.original_first + self.original_slots
     }
 
     #[doc(hidden)]
     pub fn context(&mut self) -> Result<&mut IndexContext> {
+        if self.poisoned {
+            return Err("workspace requires reopening after a persistence failure".into());
+        }
+        self.flush_pending()?;
         self.index
             .as_mut()
             .filter(|_| !self.poisoned)
             .ok_or_else(|| "workspace requires reopening after a persistence failure".into())
     }
 
+    /// Currently published main+delta index without publishing pending records.
+    #[doc(hidden)]
+    pub fn published_context(&self) -> Result<&IndexContext> {
+        self.index
+            .as_ref()
+            .filter(|_| !self.poisoned)
+            .ok_or_else(|| "workspace requires reopening after a persistence failure".into())
+    }
+
+    #[doc(hidden)]
+    pub fn physical_document_count(&self) -> u64 {
+        self.index.as_ref().map_or(0, IndexContext::DocumentCount) + self.delta_documents
+    }
+
     #[doc(hidden)]
     pub fn active_document_count(&self) -> u64 {
-        self.base.as_ref().map_or(0, |base| base.active) + self.indexed.len() as u64
+        self.original_active + self.active_slots.len() as u64 + self.pending.len() as u64
     }
 
     #[doc(hidden)]
     pub fn is_active_document(&mut self, id: u64) -> bool {
         if let Some(slot) = id.checked_sub(self.memory_first()) {
-            return slot < self.indexed.len() as u64;
+            return usize::try_from(slot)
+                .ok()
+                .and_then(|slot| self.indexed.get(slot))
+                .is_some_and(Option::is_some);
         }
-        self.context().is_ok_and(|index| {
+        self.index.as_ref().is_some_and(|index| {
             index.GetDocDataEntry(id).is_some() && !index.GetDocPath(id).starts_with("memory:")
         })
     }
@@ -442,50 +760,8 @@ impl MemoryStore {
         let slot = usize::try_from(id.checked_sub(self.memory_first())?).ok()?;
         self.indexed
             .get(slot)
+            .and_then(Option::as_ref)
             .map(|key| self.sourced(&self.items[key]))
-    }
-
-    fn rebuild_index(&mut self) -> Result<()> {
-        self.index = None;
-        let base = self.base.as_ref().unwrap();
-        let base_path = base.path.clone();
-        let has_base = base.slots != 0;
-        let first = self.memory_first();
-        let mut next = IndexContext::with_path_and_load_delta(None, false);
-        if has_base {
-            next.LoadIndex(&base_path.to_string_lossy())?;
-        }
-        self.add_memory_documents(&mut next, first, !has_base);
-        let mut staging = self.index_path.as_os_str().to_owned();
-        staging.push(".staging");
-        let staging = PathBuf::from(staging);
-        if self.indexed.is_empty() {
-            std::fs::copy(&base_path, &staging)?;
-        } else if has_base {
-            let delta = delta_path(&base_path);
-            let merged = next
-                .SaveIndex(&delta.to_string_lossy())
-                .and_then(|()| next.Merge(&staging.to_string_lossy()));
-            drop(next);
-            remove_if_present(&delta)?;
-            merged?;
-        } else {
-            next.SaveIndex(&staging.to_string_lossy())?;
-        }
-        publish_file(&staging, &self.index_path)?;
-        let mut index = IndexContext::with_path_and_load_delta(None, false);
-        index.LoadIndex(&self.index_path.to_string_lossy())?;
-        index.VectorSearch(&[], 0, crate::VectorMetric::Cosine, 0);
-        self.index = Some(index);
-        Ok(())
-    }
-
-    fn publish_index(&mut self) -> Result<()> {
-        if let Err(error) = self.rebuild_index() {
-            self.poisoned = true;
-            return Err(format!("cannot publish memory index; reopen workspace: {error}").into());
-        }
-        Ok(())
     }
 
     fn validate_index(index: &Value) -> Result<()> {
@@ -515,46 +791,37 @@ impl MemoryStore {
         self.revision += 1;
         self.sources
             .insert(self.revision, (offset, line.len() as u64 - 1));
-        self.index = None;
         Ok(())
     }
 
-    fn add_memory_documents(&mut self, index: &mut IndexContext, first: u64, vectors: bool) {
-        self.indexed.clear();
-        for (id, item) in &self.items {
-            if item.get("index") == Some(&Value::Bool(false)) {
-                continue;
+    fn memory_document(&self, id: &Identity, item: &Value, doc_id: u64) -> Document {
+        let mut text = Vec::new();
+        if let Some(paths) = item.get("index").and_then(Value::as_array) {
+            for path in paths {
+                let path = path.as_str().unwrap().replace('[', ".").replace(']', "");
+                selected_text(
+                    &item["value"],
+                    &if path == "$" {
+                        vec![]
+                    } else {
+                        path.split('.').collect()
+                    },
+                    &mut text,
+                );
             }
-            let mut text = Vec::new();
-            if let Some(paths) = item.get("index").and_then(Value::as_array) {
-                for path in paths {
-                    let path = path.as_str().unwrap().replace('[', ".").replace(']', "");
-                    selected_text(
-                        &item["value"],
-                        &if path == "$" {
-                            vec![]
-                        } else {
-                            path.split('.').collect()
-                        },
-                        &mut text,
-                    );
-                }
+        } else {
+            text.push(item["value"].to_string());
+        }
+        Document {
+            doc_id,
+            path: self.locator(item),
+            title: id.1.clone(),
+            body: if item["index"].is_array() && !text.is_empty() {
+                text.join("\n") + "\n"
             } else {
-                text.push(item["value"].to_string());
-            }
-            let doc = Document {
-                doc_id: first + self.indexed.len() as u64,
-                path: self.locator(item),
-                title: id.1.clone(),
-                body: if item["index"].is_array() && !text.is_empty() {
-                    text.join("\n") + "\n"
-                } else {
-                    text.join("\n")
-                },
-                ..Default::default()
-            };
-            index.AddDocument(&doc, vectors);
-            self.indexed.push(id.clone());
+                text.join("\n")
+            },
+            ..Default::default()
         }
     }
 
@@ -643,8 +910,11 @@ impl MemoryStore {
                     .map_or(now, |item| item["created_at"].as_u64().unwrap());
                 let item = json!({"namespace": id.0, "key": id.1, "value": value, "created_at": created, "updated_at": now, "revision": self.revision + 1, "index": index});
                 self.append(&json!({"op":"put", "revision":self.revision + 1, "item":item}))?;
-                self.items.insert(id, item.clone());
-                self.publish_index()?;
+                self.invalidate(&id);
+                self.items.insert(id.clone(), item.clone());
+                if index != &Value::Bool(false) {
+                    self.pending.insert(id);
+                }
                 Ok(self.sourced(&item))
             }
             "delete" => {
@@ -652,8 +922,8 @@ impl MemoryStore {
                 let existed = self.items.contains_key(&id);
                 if existed {
                     self.append(&json!({"op":"delete", "revision":self.revision + 1, "namespace": id.0, "key":id.1}))?;
+                    self.invalidate(&id);
                     self.items.remove(&id);
-                    self.publish_index()?;
                 }
                 Ok(json!(existed))
             }
@@ -683,11 +953,12 @@ impl MemoryStore {
                         .map(|(id, _)| (id.clone(), None))
                         .collect()
                 } else {
-                    if self.indexed.is_empty() {
+                    self.flush_pending()?;
+                    if self.active_slots.is_empty() {
                         return Ok(json!([]));
                     }
                     let first = self.memory_first();
-                    let count = i32::try_from(self.index.as_ref().unwrap().DocumentCount())
+                    let count = i32::try_from(self.physical_document_count())
                         .map_err(|_| "too many indexed documents")?;
                     self.index
                         .as_mut()
@@ -703,6 +974,7 @@ impl MemoryStore {
                                     )
                                     .ok()?,
                                 )
+                                .and_then(Option::as_ref)
                                 .map(|id| (id.clone(), Some(f64::from(hit.score))))
                         })
                         .collect()
@@ -773,8 +1045,9 @@ impl MemoryStore {
             }
             "info" => Ok(
                 json!({"engine":"moonshot", "records":self.items.len(), "revision":self.revision,
-                    "index_path":self.index_path, "records_path":self.log_path}),
+                    "index_path":self.index_path, "records_path":self.log_path, "index":self.index_stats()}),
             ),
+            "compact" => self.compact(),
             _ => Err(format!("unsupported operation: {op}").into()),
         }
     }

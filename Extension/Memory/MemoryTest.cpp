@@ -93,7 +93,6 @@ void TestExistingIndex() {
         Require(original.SaveIndex(PathText(workspace.path / "original.delta.idx").c_str()), "cannot create original test delta");
         second = VectorOf(*original.GetDeltaContext(), firstId + 1);
     }
-    std::string historicalSource;
     {
         MemoryStore store(records, path);
         CheckOriginal(store, first, second, firstId);
@@ -103,45 +102,27 @@ void TestExistingIndex() {
         try { MemoryStore competing(workspace.path / "competing", path); }
         catch (const std::exception&) { locked = true; }
         Require(locked, "a second owner acquired the same index");
-        const auto item = Put(store, "note", "obsoleteamber");
-        historicalSource = item.at("source").at("locator").get<std::string>();
-        Require(ActiveHits(store, "obsoleteamber") == std::vector<uint64_t>{firstId + 2}, "memory physical ID did not account for base documents");
-        Require(store.ResolveMemoryDocument(firstId + 2, historicalSource).at("key") == "note", "memory resolver failed");
-        Require(store.Context().VectorCount() == 2 && store.Context().GetDocDataEntry(firstId + 2)->DDE_VectorFormat == 0,
-            "memory hash vectors were mixed into an imported vector space");
+        Put(store, "note", "mixedquartz");
+        Require(Search(store, "mixedquartz").size() == 1, "memory was not added to a regular index");
+        Put(store, "note", "updatedquartz");
+        Require(Search(store, "mixedquartz").empty() && Search(store, "updatedquartz").size() == 1, "mixed update failed");
+        store.Execute({{"op", "delete"}, {"namespace", {"one"}}, {"key", "note"}});
+        Require(Search(store, "updatedquartz").empty(), "mixed delete failed");
+        Require(!std::filesystem::exists(records / "memory.base.idx"), "opening a regular index created a snapshot");
+        bool rejected = false;
+        try { store.Execute({{"op", "compact"}}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        Require(rejected, "compaction renumbered an index with non-memory documents");
         CheckOriginal(store, first, second, firstId);
-        Put(store, "note", "currentcobalt");
-        Require(ActiveHits(store, "obsoleteamber").empty(), "superseded memory remains searchable");
-        Require(store.ResolveMemoryDocument(firstId + 2, historicalSource).is_null(), "stale source resolved after document ID reuse");
-        Require(MemoryStore::ReadSource(records, historicalSource).at("value").at("text") == "obsoleteamber", "historical locator was not stable");
-        Put(store, "private", "currentcobalt", "two");
-        Require(Search(store, "currentcobalt").size() == 1, "memory search crossed namespace boundary");
-        Require(Search(store, "originalquartz").empty(), "ordinary document leaked into memory search");
-        CheckOriginal(store, first, second, firstId);
-        Require(store.Execute({{"op", "delete"}, {"namespace", {"one"}}, {"key", "note"}}) == true, "delete failed");
-        Require(Search(store, "currentcobalt").empty(), "deleted revision is still searchable");
-        Require(store.ActiveDocumentCount() == 3, "active count includes deleted revision");
-        CheckOriginal(store, first, second, firstId);
-    }
-    // Simulate a crash after a durable event but before public index publication.
-    {
-        std::ofstream log(records / "records.jsonl", std::ios::binary | std::ios::app);
-        const Json item = {{"namespace", {"one"}}, {"key", "replayed"}, {"value", {{"text", "replayviolet"}}},
-            {"revision", uint64_t{5}}, {"created_at", uint64_t{1}}, {"updated_at", uint64_t{1}}, {"index", nullptr}};
-        log << Json({{"op", "put"}, {"revision", uint64_t{5}}, {"item", item}}).dump() << '\n';
     }
     {
         MemoryStore store(records, path);
         CheckOriginal(store, first, second, firstId);
-        Require(Search(store, "obsoleteamber").empty() && Search(store, "currentcobalt").empty(), "old memory revisions reappeared on reopen");
-        Require(Search(store, "replayviolet").size() == 1, "committed event was not replayed");
-        Require(Search(store, "currentcobalt", "two").size() == 1, "other namespace did not survive reopen");
-        Require(store.ActiveDocumentCount() == 4, "wrong active count after replay");
-        Require(store.Context().VectorCount() == 2, "imported vectors did not survive replay or memory vectors mixed spaces");
+        Require(store.ActiveDocumentCount() == 2, "reopened regular index changed");
     }
     {
         IndexContext native("", PathText(path).c_str());
-        Require(native.TotalDocumentCount() == 4 && !native.HasDelta(), "public index is not consolidated for native readers");
+        Require(native.TotalDocumentCount() == 4 && native.DocumentCount() == 2 && native.HasDelta(), "public index lost historical documents");
         Require(VectorOf(native, firstId) == first && VectorOf(native, firstId + 1) == second, "reopened native vector bytes changed");
     }
 }
@@ -150,13 +131,16 @@ void TestEmptyIndex() {
     Workspace workspace;
     {
         MemoryStore store(workspace.path);
+        Require(!std::filesystem::exists(workspace.path / "memory.base.idx"), "empty workspace created a base index");
         Require(store.ActiveDocumentCount() == 0 && store.Context().DocumentCount() == 0, "empty startup is not empty");
         Require(!store.IsActiveDocument(0) && store.DocumentSource(0).empty(), "empty index resolved a document");
         Require(Search(store, "absent").empty(), "empty search returned a hit");
         Put(store, "only", "emptytoput");
+        Require(!std::filesystem::exists(workspace.path / "memory.base.idx"), "adding a memory created a base index");
         Require(Search(store, "emptytoput").size() == 1, "empty-to-put transition failed");
         store.Execute({{"op", "delete"}, {"namespace", {"one"}}, {"key", "only"}});
-        Require(store.Context().DocumentCount() == 0 && store.Context().VectorCount() == 0, "delete-to-empty retained documents/vectors");
+        Require(!std::filesystem::exists(workspace.path / "memory.base.idx"), "deleting a memory created a base index");
+        Require(store.Context().DocumentCount() == 1 && !store.IsActiveDocument(0), "delete rewrote or retained the active document");
     }
     {
         MemoryStore store(workspace.path);
@@ -166,33 +150,191 @@ void TestEmptyIndex() {
     }
 }
 
-void TestLegacyMemoryIndex() {
+void TestIncrementalRecovery() {
     Workspace workspace;
+    const auto path = workspace.path / "memory.idx";
+    const auto delta = workspace.path / "memory.delta.idx";
+    std::string firstSource;
     {
-        const Json item = {{"namespace", {"one"}}, {"key", "legacy"}, {"value", {{"text", "legacyamber"}}},
-            {"revision", uint64_t{1}}, {"created_at", uint64_t{1}}, {"updated_at", uint64_t{1}}, {"index", nullptr}};
-        std::ofstream log(workspace.path / "records.jsonl", std::ios::binary);
-        log << Json({{"op", "put"}, {"revision", uint64_t{1}}, {"item", item}}).dump() << '\n';
-        IndexContext legacy;
+        MemoryStore store(workspace.path);
+        firstSource = Put(store, "z-first", "firstzircon").at("source").at("locator").get<std::string>();
+        Put(store, "a-second", "secondzircon");
+        store.Context();
+        Require(store.DocumentSource(0) == firstSource, "adding a record rewrote existing document IDs");
+        Require(ActiveHits(store, "firstzircon") == std::vector<uint64_t>{0}, "first incremental document disappeared");
+        Require(ActiveHits(store, "secondzircon") == std::vector<uint64_t>{1}, "second incremental document missing");
+    }
+
+    const auto oldTime = std::filesystem::last_write_time(path) - std::chrono::hours(24);
+    std::filesystem::last_write_time(path, oldTime);
+    const auto recordedTime = std::filesystem::last_write_time(path);
+    const auto mergeInput = workspace.path / "memory.idx.merge-input";
+    const auto mergeDelta = workspace.path / "memory.idx.delta.merge-input";
+    const auto deltaStaging = workspace.path / "memory.idx.delta.merge-input.staging";
+    std::filesystem::copy_file(path, mergeInput);
+    { std::ofstream interrupted(mergeDelta); interrupted << "incomplete"; }
+    { std::ofstream interrupted(deltaStaging); interrupted << "incomplete"; }
+    {
+        MemoryStore store(workspace.path);
+        Require(std::filesystem::last_write_time(path) == recordedTime, "normal reopen rewrote the index");
+        Require(!std::filesystem::exists(mergeInput) && !std::filesystem::exists(mergeDelta) &&
+            !std::filesystem::exists(deltaStaging),
+            "interrupted private merge was not cleaned up");
+        Require(store.DocumentSource(0) == firstSource && Search(store, "secondzircon").size() == 1,
+            "normal reopen changed indexed documents");
+    }
+
+    const auto logPath = workspace.path / "records.jsonl";
+    const auto offset = std::filesystem::file_size(logPath);
+    const Json item = {{"namespace", {"one"}}, {"key", "pending"}, {"value", {{"text", "pendingzircon"}}},
+        {"revision", uint64_t{3}}, {"created_at", uint64_t{1}}, {"updated_at", uint64_t{1}}, {"index", nullptr}};
+    const auto event = Json({{"op", "put"}, {"revision", uint64_t{3}}, {"item", item}}).dump();
+    {
+        std::ofstream log(logPath, std::ios::binary | std::ios::app);
+        log << event << '\n';
+    }
+    const auto locator = "memory:records.jsonl#" + std::to_string(offset) + ":" + std::to_string(event.size());
+    auto writeDelta = [&] {
+        IndexContext writer;
         Document doc;
-        doc.path = "memory:1";
-        doc.body = "legacyamber";
-        legacy.AddDocument(doc, false);
-        Require(legacy.SaveIndex(PathText(workspace.path / "memory.idx").c_str()), "cannot create legacy index");
+        doc.doc_id = 2;
+        doc.path = locator;
+        doc.title = "pending";
+        doc.body = item.at("value").dump();
+        writer.AddDocument(doc);
+        Require(writer.SaveIndex(PathText(delta).c_str()), "cannot create pending test delta");
+    };
+    writeDelta();
+    {
+        MemoryStore store(workspace.path);
+        Require(store.ActiveDocumentCount() == 3 && Search(store, "pendingzircon").size() == 1,
+            "pending delta was not recovered");
+        Require(std::filesystem::exists(delta) && store.Context().DocumentCount() == 2, "live memory delta was merged on open");
+        store.Execute({{"op", "compact"}});
+        Require(!std::filesystem::exists(delta) && store.Context().DocumentCount() == 3, "compaction did not fold the delta");
+    }
+    writeDelta();
+    {
+        MemoryStore store(workspace.path);
+        Require(store.ActiveDocumentCount() == 3 && Search(store, "pendingzircon").size() == 1,
+            "already merged delta was replayed twice");
+        Require(!std::filesystem::exists(delta), "already merged delta was not removed");
+    }
+    {
+        const Json missing = {{"namespace", {"one"}}, {"key", "missing"}, {"value", {{"text", "missingzircon"}}},
+            {"revision", uint64_t{4}}, {"created_at", uint64_t{1}}, {"updated_at", uint64_t{1}}, {"index", nullptr}};
+        std::ofstream log(logPath, std::ios::binary | std::ios::app);
+        log << Json({{"op", "put"}, {"revision", uint64_t{4}}, {"item", missing}}).dump() << '\n';
     }
     {
         MemoryStore store(workspace.path);
-        Require(store.ActiveDocumentCount() == 1 && !store.IsActiveDocument(0), "legacy physical duplicate is active");
-        Require(ActiveHits(store, "legacyamber") == std::vector<uint64_t>{1}, "legacy memory was not remapped");
-        Put(store, "legacy", "legacysapphire");
-        Require(ActiveHits(store, "legacyamber").empty(), "legacy obsolete posting is active");
-        store.Execute({{"op", "put"}, {"namespace", {"one"}}, {"key", "legacy"}, {"value", {{"text", "notindexed"}}}, {"index", false}});
-        Require(store.ActiveDocumentCount() == 0 && ActiveHits(store, "legacysapphire").empty(), "index=false retained a searchable revision");
+        Require(store.ActiveDocumentCount() == 4 && Search(store, "missingzircon").size() == 1,
+            "committed record without a delta was not recovered");
+        Require(store.DocumentSource(0) == firstSource, "record recovery rebuilt existing documents");
+    }
+    {
+        IndexContext native("", PathText(path).c_str());
+        Require(native.TotalDocumentCount() == 4 && native.DocumentCount() == 3 && native.HasDelta(), "native reader saw an inconsistent index");
+    }
+}
+
+void TestTombstonesAndBatching() {
+    Workspace workspace;
+    const auto path = workspace.path / "memory.idx";
+    {
+        MemoryStore store(workspace.path);
+        const auto emptySize = std::filesystem::file_size(path);
+        Put(store, "pet", "oldcat");
+        Put(store, "other", "commonquartz");
+        Require(std::filesystem::file_size(path) == emptySize, "writes published separately instead of batching");
+        Require(Search(store, "oldcat").size() == 1, "initial batch missing");
+        const auto before = std::filesystem::last_write_time(path);
+        Put(store, "pet", "temporarybird");
+        Put(store, "pet", "newdog commonquartz");
+        Require(!store.IsActiveDocument(0), "old version is still active");
+        Require(std::filesystem::last_write_time(path) == before, "update rewrote index");
+        Require(Search(store, "oldcat").empty() && Search(store, "temporarybird").empty(), "obsolete version was returned");
+        Require(Search(store, "newdog").size() == 1 && store.Context().TotalDocumentCount() == 3, "batch did not append only the latest version");
+        Require(!store.Context().Enqueue("oldcat", {}, "TB", 3).Wait().empty(), "old posting was removed");
+        Require(store.IsActiveDocument(2), "new document ID is not active");
+        const auto beforeDelete = std::filesystem::last_write_time(path);
+        store.Execute({{"op", "delete"}, {"namespace", {"one"}}, {"key", "pet"}});
+        Require(std::filesystem::last_write_time(path) == beforeDelete && !store.IsActiveDocument(2), "delete rewrote index or failed to invalidate");
+        store.Execute({{"op", "put"}, {"namespace", {"one"}}, {"key", "other"}, {"value", {{"text", "privatequartz"}}}, {"index", false}});
+        Require(Search(store, "commonquartz").empty(), "unindexed update returned an old version");
+        Require(store.Execute({{"op", "get"}, {"namespace", {"one"}}, {"key", "other"}}).at("value").at("text") == "privatequartz", "unindexed value is unavailable");
+        Put(store, "pet", "laterdog");
     }
     {
         MemoryStore store(workspace.path);
-        Require(store.ActiveDocumentCount() == 0 && ActiveHits(store, "legacyamber").empty(), "legacy posting resurrected on reopen");
-        Require(store.Execute({{"op", "get"}, {"namespace", {"one"}}, {"key", "legacy"}}).at("value").at("text") == "notindexed", "legacy record compatibility was lost");
+        Require(!store.IsActiveDocument(0) && !store.IsActiveDocument(1) && !store.IsActiveDocument(2), "restart resurrected old documents");
+        Require(Search(store, "laterdog").size() == 1 && store.IsActiveDocument(3), "pending restart did not append a new document ID");
+        Require(store.Context().TotalDocumentCount() == 4, "physical history was rebuilt on restart");
+        Put(store, "other", "publicquartz");
+        Require(Search(store, "publicquartz").size() == 1 && store.IsActiveDocument(4), "unindexed record was not reindexed");
+        Put(store, "pending-delete", "neverpublished");
+        store.Execute({{"op", "delete"}, {"namespace", {"one"}}, {"key", "pending-delete"}});
+        Require(Search(store, "neverpublished").empty() && store.Context().TotalDocumentCount() == 5, "deleted pending record was indexed");
+    }
+}
+
+void SetDeltaLimit(const char* value) {
+#ifdef _WIN32
+    _putenv_s("MOONSHOT_MEMORY_DELTA_LIMIT", value);
+#else
+    if (*value) setenv("MOONSHOT_MEMORY_DELTA_LIMIT", value, 1);
+    else unsetenv("MOONSHOT_MEMORY_DELTA_LIMIT");
+#endif
+}
+
+void TestDeltaMergeRecoveryAndCompaction() {
+    Workspace workspace;
+    const auto path = workspace.path / "memory.idx";
+    const auto delta = workspace.path / "memory.delta.idx";
+    SetDeltaLimit("3");
+    struct Restore { ~Restore() { SetDeltaLimit(""); } } restore;
+    auto stats = [](MemoryStore& store) { return store.Execute({{"op", "info"}}).at("index"); };
+    {
+        MemoryStore store(workspace.path);
+        Put(store, "a", "alphaone");
+        Require(Search(store, "alphaone").size() == 1 && !std::filesystem::exists(delta), "first batch did not become the main index");
+        const auto mainTime = std::filesystem::last_write_time(path);
+        Put(store, "b", "betaone");
+        Require(Search(store, "betaone").size() == 1, "delta record is not searchable");
+        Put(store, "c", "gammaone");
+        Require(Search(store, "gammaone").size() == 1, "second delta record is not searchable");
+        Require(std::filesystem::last_write_time(path) == mainTime && std::filesystem::exists(delta), "delta flush rewrote the main index");
+        Require(stats(store).at("main_documents") == 1 && stats(store).at("delta_documents") == 2, "wrong delta statistics");
+
+        Put(store, "b", "betatwo");
+        Require(Search(store, "betatwo").size() == 1 && Search(store, "betaone").empty(), "merged update is wrong");
+        Require(!std::filesystem::exists(delta) && stats(store).at("main_documents") == 4, "delta limit did not merge");
+        Require(stats(store).at("inactive_memory_documents") == 1, "wrong inactive statistics");
+
+        Put(store, "e", "epsilonone");
+        Require(store.PublishedContext().TotalDocumentCount() == 4 && stats(store).at("pending_memory_documents") == 1,
+            "a read-only status flushed pending records");
+
+        std::filesystem::create_directory(workspace.path / "memory.delta.idx.staging");
+        bool failed = false;
+        try { Search(store, "epsilonone"); }
+        catch (const std::exception&) { failed = true; }
+        Require(failed, "injected flush failure did not fail");
+        Require(store.Execute({{"op", "get"}, {"namespace", {"one"}}, {"key", "e"}}).at("value").at("text") == "epsilonone",
+            "flush failure poisoned the workspace");
+        Require(Search(store, "epsilonone").size() == 1 && Search(store, "betatwo").size() == 1, "flush did not recover after failure");
+
+        const auto compacted = store.Execute({{"op", "compact"}});
+        Require(compacted.at("physical_documents_before") == 5 && compacted.at("physical_documents") == 4, "compaction kept inactive documents");
+        Require(!std::filesystem::exists(delta) && stats(store).at("inactive_memory_documents") == 0, "compaction left a delta or tombstones");
+        for (const auto* query : {"alphaone", "betatwo", "gammaone", "epsilonone"})
+            Require(Search(store, query).size() == 1, "compaction lost an active record");
+        Require(Search(store, "betaone").empty(), "compaction resurrected an old version");
+    }
+    {
+        MemoryStore store(workspace.path);
+        Require(stats(store).at("physical_documents") == 4 && stats(store).at("pending_memory_documents") == 0, "compacted index changed on reopen");
+        Require(Search(store, "betatwo").size() == 1 && Search(store, "betaone").empty(), "reopened compacted index is wrong");
     }
 }
 }
@@ -201,7 +343,9 @@ int main() {
     try {
         TestExistingIndex();
         TestEmptyIndex();
-        TestLegacyMemoryIndex();
+        TestIncrementalRecovery();
+        TestTombstonesAndBatching();
+        TestDeltaMergeRecoveryAndCompaction();
         std::cout << "MemoryStore library tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -2,13 +2,17 @@
 #include "Source.h"
 #include "IndexContext.h"
 
+#include <charconv>
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -217,6 +221,26 @@ void SelectedText(const Json& value, const std::string& path, std::vector<std::s
 uint64_t Now() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 }
+
+std::filesystem::path Suffixed(std::filesystem::path path, const char* suffix) {
+    path += suffix;
+    return path;
+}
+
+void RemoveIfPresent(const std::filesystem::path& path) {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+uint64_t DeltaLimit() {
+    constexpr uint64_t fallback = 1024;
+    const char* text = std::getenv("MOONSHOT_MEMORY_DELTA_LIMIT");
+    if (!text || !*text) return fallback;
+    uint64_t value = 0;
+    const auto end = text + std::strlen(text);
+    const auto [last, error] = std::from_chars(text, end, value);
+    return error == std::errc{} && last == end && value > 0 ? value : fallback;
+}
 }
 
 struct MemoryStore::Impl {
@@ -224,7 +248,6 @@ struct MemoryStore::Impl {
     WorkspaceLock indexLock;
     std::filesystem::path logPath;
     std::filesystem::path indexPath;
-    std::filesystem::path basePath;
     uint64_t baseFirstDocument = 0;
     uint64_t baseDocuments = 0;
     uint64_t memoryFirstDocument = 0;
@@ -233,7 +256,10 @@ struct MemoryStore::Impl {
     std::map<Identity, Json> items;
     uint64_t revision = 0;
     std::unique_ptr<IndexContext> index;
-    std::vector<Identity> indexed;
+    std::vector<std::optional<Identity>> indexed;
+    std::map<Identity, size_t> activeSlots;
+    std::set<Identity> pending;
+    uint64_t deltaLimit = DeltaLimit();
     bool poisoned = false;
 
     Impl(const std::filesystem::path& directory, const std::filesystem::path& requestedIndex) {
@@ -245,9 +271,6 @@ struct MemoryStore::Impl {
         auto lockPath = indexPath;
         lockPath += ".memory.lock";
         indexLock.Open(lockPath);
-        basePath = logPath.parent_path() / "memory.base.idx";
-        if (basePath == indexPath || DeltaPath(basePath) == indexPath)
-            throw std::invalid_argument("index path conflicts with internal memory snapshot");
         if (!std::filesystem::exists(logPath)) { std::ofstream create(logPath, std::ios::binary); if (!create) throw std::runtime_error("cannot create record log"); }
         std::ifstream input(logPath, std::ios::binary);
         if (!input) throw std::runtime_error("cannot read record log");
@@ -295,56 +318,264 @@ struct MemoryStore::Impl {
         return result;
     }
 
-    void OpenIndex() {
-        // Freeze original postings and DocData (including quantized vectors), not
-        // their source files. This snapshot is committed before the public index
-        // can change, so the record log can always replay a failed publication.
-        if (!std::filesystem::exists(basePath)) {
-            auto temporary = basePath;
-            temporary += ".staging";
-            if (std::filesystem::exists(indexPath)) {
-                auto original = LoadNativeIndex(indexPath, true);
-                if (original->HasDelta()) {
-                    if (original->DocumentCount() == 0)
-                        std::filesystem::copy_file(DeltaPath(indexPath), temporary, std::filesystem::copy_options::overwrite_existing);
-                    else if (!MergeNative(*original, temporary))
-                        throw std::runtime_error("cannot snapshot original index delta");
-                } else std::filesystem::copy_file(indexPath, temporary, std::filesystem::copy_options::overwrite_existing);
-            } else SaveEmptyIndex(temporary);
-            PublishFile(temporary, basePath);
-        }
-        {
-            auto base = LoadNativeIndex(basePath);
-            baseDocuments = base->DocumentCount();
-            if (baseDocuments) baseFirstDocument = reinterpret_cast<const DocDataEntry*>(base->RawDocData())->DDE_DocID;
-            memoryFirstDocument = baseFirstDocument + baseDocuments;
-            for (uint64_t slot = 0; slot < baseDocuments; ++slot) {
-                const auto id = baseFirstDocument + slot;
-                if (base->GetDocDataEntry(id) && !base->GetDocPath(id).starts_with("memory:")) ++originalDocuments;
-            }
-        }
-        // Once the durable snapshot owns an imported delta, the public file is
-        // published consolidated. Do not let ordinary native readers add it twice.
-        std::filesystem::remove(DeltaPath(indexPath));
-        PublishIndex();
+    void ResetIndexState() {
+        index.reset();
+        baseFirstDocument = baseDocuments = memoryFirstDocument = originalDocuments = 0;
+        indexed.clear();
+        activeSlots.clear();
+        pending.clear();
     }
 
-    void PublishIndex() {
-        try {
-            // Close the sole public reader before replacement (FileAccess does
-            // not share delete handles on Windows).
-            index.reset();
+    void RemoveTemporaries() const {
+        const auto mergeInput = Suffixed(indexPath, ".merge-input");
+        const auto mergeDelta = DeltaPath(mergeInput);
+        RemoveIfPresent(Suffixed(indexPath, ".staging"));
+        RemoveIfPresent(Suffixed(DeltaPath(indexPath), ".staging"));
+        RemoveIfPresent(Suffixed(mergeDelta, ".staging"));
+        RemoveIfPresent(mergeDelta);
+        RemoveIfPresent(mergeInput);
+    }
+
+    void OpenIndex() {
+        if (!std::filesystem::exists(indexPath)) {
             auto temporary = indexPath;
             temporary += ".staging";
-            BuildIndex(temporary);
+            SaveEmptyIndex(temporary);
             PublishFile(temporary, indexPath);
-            index = LoadNativeIndex(indexPath);
-            NativeDiagnostics diagnostics;
-            index->VectorSearch({}, 0);
+        }
+        RecoverDelta();
+        RemoveTemporaries();
+        index = LoadNativeIndex(indexPath, true);
+        if (index->DocumentCount())
+            baseFirstDocument = reinterpret_cast<const DocDataEntry*>(index->RawDocData())->DDE_DocID;
+        while (baseDocuments < index->DocumentCount()) {
+            const auto id = baseFirstDocument + baseDocuments;
+            if (index->GetDocPath(id).starts_with("memory:records.jsonl#")) break;
+            if (index->GetDocDataEntry(id)) ++originalDocuments;
+            ++baseDocuments;
+        }
+        memoryFirstDocument = baseFirstDocument + baseDocuments;
+        ReconcileIndex();
+        { NativeDiagnostics diagnostics; index->VectorSearch({}, 0); }
+    }
+
+    // A delta that continues the main index stays live. A delta already
+    // contained in the main index is left over from an interrupted merge.
+    void RecoverDelta() {
+        const auto deltaPath = DeltaPath(indexPath);
+        if (!std::filesystem::exists(deltaPath)) return;
+        auto delta = LoadNativeIndex(deltaPath);
+        if (!delta->DocumentCount()) { delta.reset(); std::filesystem::remove(deltaPath); return; }
+        const auto first = reinterpret_cast<const DocDataEntry*>(delta->RawDocData())->DDE_DocID;
+        auto base = LoadNativeIndex(indexPath);
+        const auto count = base->DocumentCount();
+        if (first < count) {
+            if (first + delta->DocumentCount() > count)
+                throw std::runtime_error("memory delta overlaps index");
+            for (uint64_t id = first; id < first + delta->DocumentCount(); ++id) {
+                const auto path = delta->GetDocPath(id);
+                if (!path.starts_with("memory:records.jsonl#") || base->GetDocPath(id) != path)
+                    throw std::runtime_error("memory delta conflicts with index");
+            }
+            delta.reset();
+            base.reset();
+            std::filesystem::remove(deltaPath);
+            return;
+        }
+        if (first != count) throw std::runtime_error("memory delta is not contiguous");
+        bool memoryOnly = true;
+        for (uint64_t id = first; memoryOnly && id < first + delta->DocumentCount(); ++id)
+            memoryOnly = delta->GetDocPath(id).starts_with("memory:records.jsonl#");
+        if (count && memoryOnly) return;
+        delta.reset();
+        base.reset();
+        auto temporary = indexPath;
+        temporary += ".staging";
+        if (!count) std::filesystem::copy_file(deltaPath, temporary, std::filesystem::copy_options::overwrite_existing);
+        else {
+            // A delta written by another Moon tool is folded in once, so the
+            // live delta only ever contains memory records rebuildable from the log.
+            auto both = LoadNativeIndex(indexPath, true);
+            if (!both->HasDelta() || !MergeNative(*both, temporary))
+                throw std::runtime_error("cannot merge existing index delta");
+        }
+        PublishFile(temporary, indexPath);
+        std::filesystem::remove(deltaPath);
+    }
+
+    void ReconcileIndex() {
+        std::map<std::string, Identity> missing;
+        for (const auto& [id, item] : items)
+            if (item.value("index", Json(nullptr)) != false) missing.emplace(Locator(item), id);
+        indexed.clear();
+        activeSlots.clear();
+        pending.clear();
+        const auto count = index->TotalDocumentCount() - baseDocuments;
+        for (uint64_t slot = 0; slot < count; ++slot) {
+            const auto found = missing.find(index->GetDocPath(memoryFirstDocument + slot));
+            if (found == missing.end()) indexed.emplace_back(std::nullopt);
+            else {
+                activeSlots.emplace(found->second, indexed.size());
+                indexed.emplace_back(found->second);
+                missing.erase(found);
+            }
+        }
+        for (const auto& [path, id] : missing) pending.insert(id);
+    }
+
+    void Invalidate(const Identity& id) {
+        pending.erase(id);
+        const auto found = activeSlots.find(id);
+        if (found == activeSlots.end()) return;
+        indexed[found->second].reset();
+        activeSlots.erase(found);
+    }
+
+    Document MemoryDocument(const Identity& id, const Json& item, uint64_t docId) const {
+        if (docId > UINT32_MAX) throw std::runtime_error("too many indexed documents");
+        Document doc;
+        doc.doc_id = docId;
+        doc.path = Locator(item);
+        doc.title = id.second;
+        const auto paths = item.value("index", Json(nullptr));
+        if (paths.is_array()) {
+            std::vector<std::string> text;
+            for (const auto& path : paths) SelectedText(item.at("value"), path.get<std::string>(), text);
+            for (const auto& part : text) doc.body += part + "\n";
+        } else doc.body = item.at("value").dump();
+        return doc;
+    }
+
+    std::vector<Identity> PendingBatch() const {
+        std::vector<Identity> batch(pending.begin(), pending.end());
+        std::sort(batch.begin(), batch.end(), [&](const auto& a, const auto& b) {
+            return items.at(a).at("revision").template get<uint64_t>() < items.at(b).at("revision").template get<uint64_t>();
+        });
+        return batch;
+    }
+
+    // Rebuilds the existing delta (same docIDs, read back from the log) plus
+    // the pending records, so the delta never needs Moon-side appends.
+    std::unique_ptr<IndexContext> BuildDelta(uint64_t first, uint64_t existing, const std::vector<Identity>& batch) const {
+        auto writer = std::make_unique<IndexContext>();
+        const bool vectors = baseDocuments == 0;
+        for (uint64_t docId = first; docId < first + existing; ++docId) {
+            const auto item = ReadSource(logPath.parent_path(), index->GetDocPath(docId));
+            writer->AddDocument(MemoryDocument(ReadIdentity(item), item, docId), vectors);
+        }
+        auto docId = first + existing;
+        for (const auto& id : batch) writer->AddDocument(MemoryDocument(id, items.at(id), docId++), vectors);
+        return writer;
+    }
+
+    void Recover() {
+        RemoveTemporaries();
+        try { ResetIndexState(); OpenIndex(); }
+        catch (...) { poisoned = true; }
+    }
+
+    void FlushPending() {
+        if (pending.empty()) return;
+        const auto batch = PendingBatch();
+        try {
+            const auto mainCount = index->DocumentCount();
+            const auto deltaFirst = baseFirstDocument + mainCount;
+            const auto deltaCount = index->TotalDocumentCount() - mainCount;
+            auto writer = BuildDelta(deltaFirst, deltaCount, batch);
+            if (!mainCount) {
+                const auto temporary = Suffixed(indexPath, ".staging");
+                if (!writer->SaveIndex(PathText(temporary).c_str())) throw std::runtime_error("cannot save memory index");
+                writer.reset();
+                index.reset();
+                PublishFile(temporary, indexPath);
+            } else if (deltaCount + batch.size() < deltaLimit) {
+                const auto deltaPath = DeltaPath(indexPath);
+                const auto staging = Suffixed(deltaPath, ".staging");
+                if (!writer->SaveIndex(PathText(staging).c_str())) throw std::runtime_error("cannot save memory delta");
+                writer.reset();
+                index.reset();
+                PublishFile(staging, deltaPath);
+            } else {
+                const auto mergeInput = Suffixed(indexPath, ".merge-input");
+                const auto mergeDelta = DeltaPath(mergeInput);
+                const auto staging = Suffixed(mergeDelta, ".staging");
+                const auto temporary = Suffixed(indexPath, ".staging");
+                index.reset();
+                RemoveTemporaries();
+                std::error_code linkError;
+                std::filesystem::create_hard_link(indexPath, mergeInput, linkError);
+                if (linkError) std::filesystem::copy_file(indexPath, mergeInput);
+                if (!writer->SaveIndex(PathText(staging).c_str())) throw std::runtime_error("cannot save memory delta");
+                writer.reset();
+                PublishFile(staging, mergeDelta);
+                auto both = LoadNativeIndex(mergeInput, true);
+                if (!both->HasDelta() || !MergeNative(*both, temporary)) throw std::runtime_error("cannot merge memory delta");
+                both.reset();
+                // A crash before the old delta is removed leaves a delta already
+                // contained in the main index; RecoverDelta discards it.
+                PublishFile(temporary, indexPath);
+                std::filesystem::remove(DeltaPath(indexPath));
+                RemoveTemporaries();
+            }
+            index = LoadNativeIndex(indexPath, true);
+            { NativeDiagnostics diagnostics; index->VectorSearch({}, 0); }
+            for (const auto& id : batch) {
+                activeSlots[id] = indexed.size();
+                indexed.push_back(id);
+            }
+            pending.clear();
         } catch (...) {
-            poisoned = true;
+            Recover();
             throw;
         }
+    }
+
+    // Renumbers active memory documents from zero; only for memory-only indexes.
+    Json Compact() {
+        if (baseDocuments) throw std::invalid_argument("compact requires an index that contains only memory records");
+        const auto before = index->TotalDocumentCount();
+        std::vector<Identity> live;
+        for (const auto& [id, item] : items)
+            if (item.value("index", Json(nullptr)) != false) live.push_back(id);
+        std::sort(live.begin(), live.end(), [&](const auto& a, const auto& b) {
+            return items.at(a).at("revision").template get<uint64_t>() < items.at(b).at("revision").template get<uint64_t>();
+        });
+        try {
+            const auto temporary = Suffixed(indexPath, ".staging");
+            if (live.empty()) SaveEmptyIndex(temporary);
+            else {
+                auto writer = std::make_unique<IndexContext>();
+                uint64_t docId = 0;
+                for (const auto& id : live) writer->AddDocument(MemoryDocument(id, items.at(id), docId++), true);
+                if (!writer->SaveIndex(PathText(temporary).c_str())) throw std::runtime_error("cannot save compacted memory index");
+            }
+            index.reset();
+            // Remove the delta first: a crash before publishing leaves the old
+            // main index, whose missing records are then requeued as pending.
+            std::filesystem::remove(DeltaPath(indexPath));
+            PublishFile(temporary, indexPath);
+            ResetIndexState();
+            OpenIndex();
+        } catch (...) {
+            Recover();
+            throw;
+        }
+        return {{"physical_documents_before", before}, {"physical_documents", index->TotalDocumentCount()}};
+    }
+
+    Json IndexStats() const {
+        const auto total = index->TotalDocumentCount();
+        const auto active = static_cast<uint64_t>(activeSlots.size());
+        return {
+            {"main_documents", index->DocumentCount()},
+            {"delta_documents", total - index->DocumentCount()},
+            {"physical_documents", total},
+            {"original_documents", originalDocuments},
+            {"active_memory_documents", active},
+            {"inactive_memory_documents", static_cast<uint64_t>(indexed.size()) - active},
+            {"pending_memory_documents", static_cast<uint64_t>(pending.size())},
+            {"delta_limit", deltaLimit},
+        };
     }
 
     void Append(const Json& event) {
@@ -368,38 +599,6 @@ struct MemoryStore::Impl {
         if (!success) { poisoned = true; throw std::runtime_error("cannot durably append record log; reopen workspace"); }
         ++revision;
         sources[revision] = {offset, bytes.size() - 1};
-        index.reset();
-    }
-
-    void BuildIndex(const std::filesystem::path& output) {
-        auto next = baseDocuments ? LoadNativeIndex(basePath) : std::make_unique<IndexContext>();
-        indexed.clear();
-        for (const auto& [id, item] : items) {
-            if (item.value("index", Json(nullptr)) == false) continue;
-            Document doc;
-            doc.doc_id = next->AllocateDocumentID();
-            if (doc.doc_id > UINT32_MAX) throw std::runtime_error("too many indexed documents");
-            doc.path = Locator(item);
-            doc.title = id.second;
-            const auto paths = item.value("index", Json(nullptr));
-            if (paths.is_array()) {
-                std::vector<std::string> text;
-                for (const auto& path : paths) SelectedText(item.at("value"), path.get<std::string>(), text);
-                for (const auto& part : text) doc.body += part + "\n";
-            } else doc.body = item.at("value").dump();
-            // Native files do not identify their embedding model. An imported
-            // vector may be BGE even at the default dimension; do not mix spaces.
-            next->AddDocument(doc, baseDocuments == 0);
-            indexed.push_back(id);
-        }
-        if (indexed.empty()) std::filesystem::copy_file(basePath, output, std::filesystem::copy_options::overwrite_existing);
-        else if (baseDocuments) {
-            const auto delta = DeltaPath(basePath);
-            if (!next->SaveIndex(PathText(delta).c_str()) || !MergeNative(*next, output))
-                throw std::runtime_error("cannot merge memory index");
-            next.reset();
-            std::filesystem::remove(delta);
-        } else if (!next->SaveIndex(PathText(output).c_str())) throw std::runtime_error("cannot save memory index");
     }
 
     bool IsActiveDocument(uint64_t docId) const {
@@ -408,13 +607,14 @@ struct MemoryStore::Impl {
         if (docId < baseFirstDocument) return false;
         if (docId < memoryFirstDocument)
             return index->GetDocDataEntry(docId) && !index->GetDocPath(docId).starts_with("memory:");
-        return docId - memoryFirstDocument < indexed.size();
+        const auto slot = docId - memoryFirstDocument;
+        return slot < indexed.size() && indexed[slot].has_value();
     }
 
     Json ResolveMemoryDocument(uint64_t docId, const std::string& expectedSource) const {
         docId = ReaderDocumentIDValue(docId);
         if (!IsActiveDocument(docId) || docId < memoryFirstDocument) return nullptr;
-        const auto& item = items.at(indexed[docId - memoryFirstDocument]);
+        const auto& item = items.at(*indexed[docId - memoryFirstDocument]);
         if (!expectedSource.empty() && expectedSource != Locator(item)) return nullptr;
         return Sourced(item);
     }
@@ -463,14 +663,19 @@ struct MemoryStore::Impl {
             const auto old = items.find(id);
             Json item = {{"namespace", id.first}, {"key", id.second}, {"value", value}, {"created_at", old == items.end() ? now : old->second.at("created_at").get<uint64_t>()}, {"updated_at", now}, {"revision", revision + 1}, {"index", policy}};
             Append({{"op", "put"}, {"revision", revision + 1}, {"item", item}});
+            Invalidate(id);
             items[id] = item;
-            PublishIndex();
+            if (policy != false) pending.insert(id);
             return Sourced(item);
         }
         if (op == "delete") {
             const auto id = ReadIdentity(request);
             const bool existed = items.contains(id);
-            if (existed) { Append({{"op", "delete"}, {"revision", revision + 1}, {"namespace", id.first}, {"key", id.second}}); items.erase(id); PublishIndex(); }
+            if (existed) {
+                Append({{"op", "delete"}, {"revision", revision + 1}, {"namespace", id.first}, {"key", id.second}});
+                Invalidate(id);
+                items.erase(id);
+            }
             return existed;
         }
         if (op == "search") {
@@ -486,11 +691,12 @@ struct MemoryStore::Impl {
                 for (const auto& [id, item] : items) candidates.emplace_back(id, nullptr);
                 std::sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) { return items.at(a.first).at("revision").template get<uint64_t>() > items.at(b.first).at("revision").template get<uint64_t>(); });
             } else {
-                if (indexed.empty()) return Json::array();
+                FlushPending();
+                if (activeSlots.empty()) return Json::array();
                 if (index->TotalDocumentCount() > INT_MAX) throw std::runtime_error("too many indexed documents");
                 for (const auto& hit : index->Enqueue(query.c_str(), {}, "TB", static_cast<int>(index->TotalDocumentCount())).Wait()) {
                     const auto docId = ReaderDocumentIDValue(hit.doc_id);
-                    if (docId >= memoryFirstDocument && docId - memoryFirstDocument < indexed.size()) candidates.emplace_back(indexed[docId - memoryFirstDocument], hit.score);
+                    if (docId >= memoryFirstDocument && IsActiveDocument(docId)) candidates.emplace_back(*indexed[docId - memoryFirstDocument], hit.score);
                 }
                 std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
             }
@@ -523,7 +729,8 @@ struct MemoryStore::Impl {
             for (const auto& ns : namespaces) { if (result.size() >= limit) break; if (skipped++ < offset) continue; result.push_back(ns); }
             return result;
         }
-        if (op == "info") return {{"engine", "moonshot"}, {"records", items.size()}, {"revision", revision}, {"index_path", PathText(indexPath)}, {"records_path", PathText(logPath)}};
+        if (op == "info") return {{"engine", "moonshot"}, {"records", items.size()}, {"revision", revision}, {"index_path", PathText(indexPath)}, {"records_path", PathText(logPath)}, {"index", IndexStats()}};
+        if (op == "compact") return Compact();
         throw std::invalid_argument("unsupported operation: " + op);
     }
 };
@@ -533,12 +740,17 @@ MemoryStore::MemoryStore(const std::filesystem::path& directory, const std::file
 MemoryStore::~MemoryStore() = default;
 IndexContext& MemoryStore::Context() {
     if (impl_->poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
+    impl_->FlushPending();
+    return *impl_->index;
+}
+const IndexContext& MemoryStore::PublishedContext() const {
+    if (impl_->poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
     return *impl_->index;
 }
 bool MemoryStore::IsActiveDocument(uint64_t docId) const { return impl_->IsActiveDocument(docId); }
 uint64_t MemoryStore::ActiveDocumentCount() const {
     if (impl_->poisoned) throw std::runtime_error("workspace requires reopening after a persistence failure");
-    return impl_->originalDocuments + impl_->indexed.size();
+    return impl_->originalDocuments + impl_->activeSlots.size() + impl_->pending.size();
 }
 std::string MemoryStore::DocumentSource(uint64_t docId) const {
     return IsActiveDocument(docId) ? impl_->index->GetDocPath(docId) : std::string{};
