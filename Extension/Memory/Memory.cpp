@@ -436,6 +436,7 @@ struct MemoryStore::Impl {
         doc.doc_id = docId;
         doc.path = Locator(item);
         doc.title = id.second;
+        doc.meta = "riverbrain";
         const auto paths = item.value("index", Json(nullptr));
         if (paths.is_array()) {
             std::vector<std::string> text;

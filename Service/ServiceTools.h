@@ -38,9 +38,13 @@ inline Json MemoryTools() {
         return fields;
     };
     return Json::array({
-        Tool("memory_put", "Store a keyed JSON record and publish its searchable revision. Earlier originals are retained.",
+        Tool("memory_put", "Store a keyed JSON record and publish its searchable revision. Earlier originals are retained. Optional PDF attachments are stored as files under attachment_id, not in the record.",
              properties({{"key", text}, {"value", {{"type", "object"}}},
-                         {"index", {{"oneOf", Json::array({Json{{"type", "boolean"}}, Json{{"type", "array"}, {"items", text}}})}}}}),
+                         {"index", {{"oneOf", Json::array({Json{{"type", "boolean"}}, Json{{"type", "array"}, {"items", text}}})}}},
+                         {"attachment_id", text},
+                         {"attachments", {{"type", "array"}, {"minItems", 1}, {"items", {{"type", "object"},
+                             {"properties", {{"name", text}, {"data", text}}}, {"required", {"name", "data"}},
+                             {"additionalProperties", false}}}}}}),
              {"key", "value"}, false),
         Tool("memory_get", "Get a keyed record, optionally at a historical revision.",
              properties({{"key", text}, {"revision", {{"type", "integer"}, {"minimum", 1}}}}), {"key"}),

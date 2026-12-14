@@ -811,6 +811,7 @@ impl MemoryStore {
             doc_id,
             path: self.locator(item),
             title: id.1.clone(),
+            meta: "riverbrain".into(),
             body: if item["index"].is_array() && !text.is_empty() {
                 text.join("\n") + "\n"
             } else {

@@ -355,16 +355,28 @@ fn build_weak_and_bigram_boost_expression(
     tokens: &[QueryTerm],
     mode: QueryCompileMode,
 ) -> Option<EvalNode> {
-    let terms = filter_weak_and_terms(tokens);
-    let base = build_weak_and_base_expression(&terms)?;
-    let Some(bigram) = build_any_bigram_query(&terms) else {
-        return Some(base);
+    // meta: terms only add score; they never recall documents.
+    let (terms, metas): (Vec<QueryTerm>, Vec<QueryTerm>) = filter_weak_and_terms(tokens)
+        .into_iter()
+        .partition(|t| t.streams != ["M"]);
+    let Some(mut node) = build_weak_and_base_expression(&terms) else {
+        return build_weak_and_base_expression(&metas);
     };
-    Some(EvalNode::Boost(BoostNode {
-        base: Box::new(base),
-        boost: Box::new(bigram),
-        boost_weight: GetQueryCompileModeParameters(mode).QMP_BigramBoostWeight,
-    }))
+    if let Some(bigram) = build_any_bigram_query(&terms) {
+        node = EvalNode::Boost(BoostNode {
+            base: Box::new(node),
+            boost: Box::new(bigram),
+            boost_weight: GetQueryCompileModeParameters(mode).QMP_BigramBoostWeight,
+        });
+    }
+    for meta in &metas {
+        node = EvalNode::Boost(BoostNode {
+            base: Box::new(node),
+            boost: Box::new(make_term_group(&meta.term, &meta.streams, 1)),
+            boost_weight: 100.0,
+        });
+    }
+    Some(node)
 }
 
 fn build_implicit_expression(tokens: &[QueryTerm], mode: QueryCompileMode) -> Option<EvalNode> {

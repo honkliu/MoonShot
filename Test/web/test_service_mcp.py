@@ -165,6 +165,60 @@ class ShennongMcpTests(unittest.TestCase):
         self.assertEqual(len(memories), 1)
         self.assertIn(memories[0]["key"], {"item-6", "item-7"})
 
+    def test_meta_riverbrain_boosts_without_recall(self):
+        memory = self.connect("/memmcp")
+        self.call("/memmcp", memory, "memory_put", {"key": "alpha", "value": {"text": "zephyr"}})
+        self.call("/memmcp", memory, "memory_put", {"key": "beta", "value": {"text": "quasar"}})
+        search = lambda query: self.request("/v1/search", {"mode": "text", "query": query})[1]["results"]
+        self.assertEqual(search("nebulon meta:riverbrain"), [])
+        boosted = search("zephyr meta:riverbrain")
+        self.assertEqual([hit["title"] for hit in boosted], ["alpha"])
+        self.assertGreater(boosted[0]["score"], search("zephyr")[0]["score"])
+        self.assertEqual({hit["title"] for hit in search("meta:riverbrain")}, {"alpha", "beta"})
+
+    def test_memory_put_uploads_pdf_attachments(self):
+        import base64
+        memory = self.connect("/memmcp")
+        folder = self.root / "documents.idx.records" / "attachments"
+        pdf = b"%PDF-1.4\n" + bytes(range(256)) * 4096 + b"\n%%EOF\n"
+        data = base64.b64encode(pdf).decode()
+        attachment_id = "0123456789abcdef0123456789abcdef"
+        link = f"/v1/memory/attachments/{attachment_id}/part-01.pdf"
+        self.call("/memmcp", memory, "memory_put", {
+            "key": "page:pdf", "value": {"text": "pdf page", "pdf": link},
+            "attachment_id": attachment_id, "attachments": [{"name": "part-01.pdf", "data": data}]})
+        self.assertEqual(self.call("/memmcp", memory, "memory_get", {"key": "page:pdf"})["value"],
+                         {"text": "pdf page", "pdf": link})
+        status, body, headers = self.request(link)
+        self.assertEqual((status, body, headers["Content-Type"]), (200, pdf, "application/pdf"))
+
+        def rejected(args, message):
+            reply = self.rpc("/memmcp", memory, "tools/call", {"name": "memory_put", "arguments": {
+                "key": "page:bad", "value": {"text": "bad"}, **args}})
+            self.assertTrue(reply["result"]["isError"], reply)
+            self.assertIn(message, reply["result"]["content"][0]["text"])
+        good = [{"name": "part-01.pdf", "data": data}]
+        other = "fedcba9876543210fedcba9876543210"
+        rejected({"attachment_id": attachment_id, "attachments": good}, "already exists")
+        rejected({"attachment_id": other}, "supplied together")
+        rejected({"attachment_id": "ABC", "attachments": good}, "hexadecimal")
+        rejected({"attachment_id": other, "attachments": [{"name": "../x.pdf", "data": data}]}, "part-NN.pdf")
+        rejected({"attachment_id": other, "attachments": good + good}, "unique")
+        rejected({"attachment_id": other, "attachments": [{"name": "part-01.pdf", "data": "a=bc"}]}, "base64")
+        rejected({"attachment_id": other, "attachments": [
+            {"name": "part-01.pdf", "data": base64.b64encode(b"not a pdf").decode()}]}, "not a PDF")
+        self.assertEqual([path.name for path in folder.iterdir()], [attachment_id])
+        import http.client
+        import urllib.parse
+        address = urllib.parse.urlsplit(self.url)
+        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=30)
+        connection.putrequest("POST", "/v1/search")
+        connection.putheader("Authorization", "Bearer " + self.token)
+        connection.putheader("Content-Length", str(3 * 1024 * 1024))
+        connection.endheaders()
+        self.assertEqual(connection.getresponse().status, 413)
+        connection.close()
+
     def test_http_head_ranges_and_missing_resources(self):
         for path, expected in (("/v1/health/ready", 200), ("/v1/documents/999", 404)):
             with self.subTest(path=path):

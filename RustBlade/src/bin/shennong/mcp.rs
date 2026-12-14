@@ -287,8 +287,11 @@ fn memory_tools() -> Vec<Value> {
         props
     };
     vec![
-        tool("memory_put","Store a keyed JSON record and publish its searchable revision. Earlier originals are retained.",
-            scope(json!({"key":text,"value":{"type":"object"},"index":{"oneOf":[{"type":"boolean"},{"type":"array","items":text}]}})),&["key","value"],false),
+        tool("memory_put","Store a keyed JSON record and publish its searchable revision. Earlier originals are retained. Optional PDF attachments are stored as files under attachment_id, not in the record.",
+            scope(json!({"key":text,"value":{"type":"object"},"index":{"oneOf":[{"type":"boolean"},{"type":"array","items":text}]},
+                "attachment_id":text,
+                "attachments":{"type":"array","minItems":1,"items":{"type":"object",
+                    "properties":{"name":text,"data":text},"required":["name","data"],"additionalProperties":false}}})),&["key","value"],false),
         tool("memory_get","Get a keyed record, optionally at a historical revision.",
             scope(json!({"key":text,"revision":{"type":"integer","minimum":1}})),&["key"],true),
         tool("memory_search","Search records in a namespace. Omit query to list recent records. Returns original source locators.",

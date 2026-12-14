@@ -9,6 +9,42 @@ use std::time::{Duration, Instant};
 
 const MAX_EMBED_TEXT: usize = 65536;
 const MAX_DOCUMENT: u64 = 1024 * 1024;
+pub(super) const MAX_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = if text.ends_with("==") {
+        2
+    } else if text.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (i, quad) in bytes.chunks(4).enumerate() {
+        let mut bits = 0;
+        for (j, &c) in quad.iter().enumerate() {
+            let pad = i * 4 + j >= bytes.len() - padding;
+            bits = bits << 6 | if pad { 0 } else { value(c)? };
+        }
+        out.extend_from_slice(&[(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+    }
+    out.truncate(out.len() - padding);
+    Some(out)
+}
 
 pub(super) struct SearchService {
     pub index_path: PathBuf,
@@ -394,6 +430,11 @@ impl SearchService {
     }
 
     pub fn memory_tool(&mut self, name: &str, mut args: Value) -> Result<Value, String> {
+        let attachments = if name == "memory_put" {
+            self.put_attachments(&mut args)?
+        } else {
+            None
+        };
         args["op"] = json!(match name {
             "memory_read" => "read_source",
             _ => name.strip_prefix("memory_").unwrap(),
@@ -401,14 +442,87 @@ impl SearchService {
         if args.get("namespace").is_none() {
             args["namespace"] = json!(["memory"]);
         }
-        let result = self
-            .memory
-            .execute(&args)
-            .map_err(|error| error.to_string())?;
+        let result = self.memory.execute(&args).map_err(|error| {
+            if let Some(folder) = &attachments {
+                let _ = fs::remove_dir_all(folder);
+            }
+            error.to_string()
+        })?;
         if name == "memory_read" && result["namespace"] != args["namespace"] {
             return Err("source is outside requested namespace".into());
         }
         Ok(result)
+    }
+
+    // Writes the PDFs to attachments/<attachment_id>/ before the record that links to them.
+    // Returns the new directory so a failed put can remove it.
+    fn put_attachments(&self, args: &mut Value) -> Result<Option<PathBuf>, String> {
+        let Some(object) = args.as_object_mut() else {
+            return Ok(None);
+        };
+        let (id, items) = match (object.remove("attachment_id"), object.remove("attachments")) {
+            (None, None) => return Ok(None),
+            (Some(Value::String(id)), Some(Value::Array(items))) => (id, items),
+            _ => return Err("attachment_id and attachments must be supplied together".into()),
+        };
+        if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err("attachment_id must be 32 lowercase hexadecimal characters".into());
+        }
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total = 0;
+        for item in items {
+            let name = item["name"].as_str().unwrap_or("").to_owned();
+            let b = name.as_bytes();
+            if !(b.len() == 11
+                && name.starts_with("part-")
+                && name.ends_with(".pdf")
+                && b[5].is_ascii_digit()
+                && b[6].is_ascii_digit())
+            {
+                return Err("attachment name must be part-NN.pdf".into());
+            }
+            if files.iter().any(|(existing, _)| *existing == name) {
+                return Err("attachment names must be unique".into());
+            }
+            let data = decode_base64(item["data"].as_str().unwrap_or(""))
+                .ok_or("attachment data must be base64")?;
+            total += data.len();
+            if total > MAX_ATTACHMENT_BYTES {
+                return Err("attachments exceed 64 MiB".into());
+            }
+            if !data.windows(5).take(1024).any(|window| window == b"%PDF-") {
+                return Err("attachment is not a PDF".into());
+            }
+            files.push((name, data));
+        }
+        let directory = self
+            .records
+            .canonicalize()
+            .map_err(|_| "memory directory is unavailable")?;
+        let root = directory.join("attachments");
+        match fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("attachment directory is unavailable".into()),
+        }
+        if root.canonicalize().ok().as_ref() != Some(&root) {
+            return Err("attachment directory is unavailable".into());
+        }
+        let folder = root.join(&id);
+        match fs::create_dir(&folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err("attachment_id already exists".into())
+            }
+            Err(_) => return Err("attachment directory could not be created".into()),
+        }
+        for (name, data) in &files {
+            if fs::write(folder.join(name), data).is_err() {
+                let _ = fs::remove_dir_all(&folder);
+                return Err("attachment could not be written".into());
+            }
+        }
+        Ok(Some(folder))
     }
 
     pub fn document(&mut self, id: u64, source: &str) -> ApiResult<Value> {

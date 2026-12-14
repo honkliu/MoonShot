@@ -18,6 +18,8 @@ mod search;
 use search::{document_id, SearchService};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
+// Base64 PDF attachments travel inside memory_put on /memmcp.
+const MAX_MEMORY_BODY: usize = search::MAX_ATTACHMENT_BYTES / 3 * 4 + MAX_BODY;
 type ApiResult<T> = Result<T, ApiError>;
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
@@ -483,20 +485,21 @@ impl State {
         if let Some(reply) = self.access(req, &path, &query) {
             return reply;
         }
-        if req.body_length().is_some_and(|size| size > MAX_BODY) {
+        let max_body = if path == "/memmcp" { MAX_MEMORY_BODY } else { MAX_BODY };
+        if req.body_length().is_some_and(|size| size > max_body) {
             return Reply::empty(413);
         }
         let mut body = Vec::new();
         if req.method() == &Method::Post {
             if req
                 .as_reader()
-                .take((MAX_BODY + 1) as u64)
+                .take((max_body + 1) as u64)
                 .read_to_end(&mut body)
                 .is_err()
             {
                 return Reply::empty(400);
             }
-            if body.len() > MAX_BODY {
+            if body.len() > max_body {
                 return Reply::empty(413);
             }
         }

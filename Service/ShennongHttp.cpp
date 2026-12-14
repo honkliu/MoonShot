@@ -57,6 +57,9 @@ static constexpr socket_t INVALID_SOCKET_FD = -1;
 #endif
 
 static constexpr size_t MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+static constexpr size_t MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+// Base64 PDF attachments travel inside memory_put on /memmcp.
+static constexpr size_t MAX_MEMORY_REQUEST_BYTES = MAX_ATTACHMENT_BYTES / 3 * 4 + MAX_REQUEST_BYTES;
 static constexpr size_t MAX_PAGE_SIZE = 100;
 static constexpr size_t MAX_EF_SEARCH = 1000000;
 static constexpr size_t BGE_MAX_TEXT_BYTES = 65536;
@@ -698,6 +701,48 @@ static std::filesystem::path RecordDirectory(const std::string& indexPath)
         : std::filesystem::path(path).concat(".records");
 }
 
+static bool IsAttachmentId(const std::string& id)
+{
+    return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+static bool IsAttachmentName(const std::string& name)
+{
+    return name.size() == 11 && name.starts_with("part-") && name.ends_with(".pdf")
+        && std::isdigit(static_cast<unsigned char>(name[5])) && std::isdigit(static_cast<unsigned char>(name[6]));
+}
+
+static std::string DecodeBase64(const std::string& text)
+{
+    auto value = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        return c == '+' ? 62 : c == '/' ? 63 : -1;
+    };
+    if (text.size() % 4 != 0)
+        throw std::invalid_argument("attachment data must be base64");
+    const size_t padding = text.ends_with("==") ? 2 : text.ends_with('=') ? 1 : 0;
+    std::string out;
+    out.reserve(text.size() / 4 * 3);
+    for (size_t i = 0; i < text.size(); i += 4) {
+        int quad[4];
+        for (size_t j = 0; j < 4; ++j) {
+            const bool pad = i + j >= text.size() - padding;
+            quad[j] = pad ? 0 : value(text[i + j]);
+            if (quad[j] < 0) throw std::invalid_argument("attachment data must be base64");
+        }
+        const uint32_t bits = (quad[0] << 18) | (quad[1] << 12) | (quad[2] << 6) | quad[3];
+        out.push_back(static_cast<char>(bits >> 16));
+        out.push_back(static_cast<char>(bits >> 8));
+        out.push_back(static_cast<char>(bits));
+    }
+    out.resize(out.size() - padding);
+    return out;
+}
+
 static std::string MakeRequestId();
 static json SearchResponseJson(const SearchResponse& response, const std::string& requestId);
 
@@ -852,12 +897,74 @@ public:
             {"memory_put", "put"}, {"memory_get", "get"}, {"memory_search", "search"},
             {"memory_read", "read_source"}, {"memory_history", "history"},
             {"memory_delete", "delete"}, {"memory_info", "info"}};
+        const auto attachments = name == "memory_put" ? PutAttachments(args) : std::filesystem::path();
         args["op"] = operations.at(name);
         if (!args.contains("namespace")) args["namespace"] = json::array({"memory"});
-        auto result = m_Memory.Execute(args);
+        json result;
+        try {
+            result = m_Memory.Execute(args);
+        } catch (...) {
+            std::error_code error;
+            if (!attachments.empty()) std::filesystem::remove_all(attachments, error);
+            throw;
+        }
         if (name == "memory_read" && result.at("namespace") != args.at("namespace"))
             throw std::invalid_argument("source is outside requested namespace");
         return result;
+    }
+
+    // Writes the PDFs to attachments/<attachment_id>/ before the record that links to them.
+    // Returns the new directory so a failed put can remove it.
+    std::filesystem::path PutAttachments(json& args) const
+    {
+        if (!args.contains("attachment_id") && !args.contains("attachments")) return {};
+        if (!args.contains("attachment_id") || !args.contains("attachments"))
+            throw std::invalid_argument("attachment_id and attachments must be supplied together");
+        const auto id = args.at("attachment_id").get<std::string>();
+        if (!IsAttachmentId(id))
+            throw std::invalid_argument("attachment_id must be 32 lowercase hexadecimal characters");
+        std::vector<std::pair<std::string, std::string>> files;
+        size_t total = 0;
+        for (const auto& item : args.at("attachments")) {
+            auto fileName = item.at("name").get<std::string>();
+            if (!IsAttachmentName(fileName))
+                throw std::invalid_argument("attachment name must be part-NN.pdf");
+            for (const auto& [existing, _] : files)
+                if (existing == fileName) throw std::invalid_argument("attachment names must be unique");
+            auto data = DecodeBase64(item.at("data").get<std::string>());
+            total += data.size();
+            if (total > MAX_ATTACHMENT_BYTES)
+                throw std::invalid_argument("attachments exceed 64 MiB");
+            if (data.find("%PDF-") >= 1024)
+                throw std::invalid_argument("attachment is not a PDF");
+            files.emplace_back(std::move(fileName), std::move(data));
+        }
+        args.erase("attachment_id");
+        args.erase("attachments");
+
+        std::error_code error;
+        const auto directory = std::filesystem::canonical(RecordDirectory(m_IndexPath), error);
+        if (error) throw std::runtime_error("memory directory is unavailable");
+        const auto root = directory / "attachments";
+        std::filesystem::create_directory(root, error);
+        if (error || std::filesystem::canonical(root, error) != root || error)
+            throw std::runtime_error("attachment directory is unavailable");
+        const auto folder = root / id;
+        if (!std::filesystem::create_directory(folder, error))
+            throw std::invalid_argument(error ? "attachment directory could not be created"
+                                              : "attachment_id already exists");
+        try {
+            for (const auto& [fileName, data] : files) {
+                std::ofstream output(folder / fileName, std::ios::binary | std::ios::trunc);
+                output.write(data.data(), static_cast<std::streamsize>(data.size()));
+                output.close();
+                if (!output) throw std::runtime_error("attachment could not be written");
+            }
+        } catch (...) {
+            std::filesystem::remove_all(folder, error);
+            throw;
+        }
+        return folder;
     }
 
     std::filesystem::path MemoryAttachment(const std::string& id, const std::string& name) const
@@ -1083,7 +1190,7 @@ static void ConfigureServer(httplib::Server& server,
                             SearchService& service,
                             const std::string& webPath)
 {
-    server.set_payload_max_length(MAX_REQUEST_BYTES);
+    server.set_payload_max_length(MAX_MEMORY_REQUEST_BYTES);
     server.set_default_headers({{"Cache-Control", "no-store"}});
     server.Get("/", [](const httplib::Request&, httplib::Response& response) {
         response.set_redirect("/ui/");
@@ -1196,6 +1303,10 @@ static void ConfigureAccess(httplib::Server& server, const Options& options)
     server.set_pre_routing_handler([token = options.Token](const httplib::Request& request,
                                                           httplib::Response& response) {
         using Result = httplib::Server::HandlerResponse;
+        if (request.path != "/memmcp" && request.get_header_value_u64("Content-Length") > MAX_REQUEST_BYTES) {
+            SetJsonResponse(response, 413, {{"error", "request body is too large"}});
+            return Result::Handled;
+        }
         const auto origin = request.get_header_value("Origin");
         if (!origin.empty() && origin != "http://" + request.get_header_value("Host")
             && origin != "https://" + request.get_header_value("Host")) {

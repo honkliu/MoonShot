@@ -337,15 +337,29 @@ private:
             QueryCompileMode mode)
     {
         auto terms = FilterWeakAndTerms(tokens);
-        auto base = BuildWeakAndBaseExpression(terms);
-        auto bigram = BuildAnyBigramQuery(terms);
-        if (!base || !bigram) return base;
+        /* meta: terms only add score; they never recall documents. */
+        auto metaBegin = std::stable_partition(terms.begin(), terms.end(),
+            [](const QueryTerm& t) { return t.streams != std::vector<std::string>{"M"}; });
+        std::vector<QueryTerm> metas(metaBegin, terms.end());
+        terms.erase(metaBegin, terms.end());
 
-        auto boostNode = std::make_shared<BoostNode>();
-        boostNode->base = std::move(base);
-        boostNode->boost = std::move(bigram);
-        boostNode->boost_weight = GetQueryCompileModeParameters(mode).QMP_BigramBoostWeight;
-        return boostNode;
+        auto node = BuildWeakAndBaseExpression(terms);
+        if (!node) return BuildWeakAndBaseExpression(metas);
+        if (auto bigram = BuildAnyBigramQuery(terms)) {
+            auto boostNode = std::make_shared<BoostNode>();
+            boostNode->base = std::move(node);
+            boostNode->boost = std::move(bigram);
+            boostNode->boost_weight = GetQueryCompileModeParameters(mode).QMP_BigramBoostWeight;
+            node = boostNode;
+        }
+        for (const auto& meta : metas) {
+            auto boostNode = std::make_shared<BoostNode>();
+            boostNode->base = std::move(node);
+            boostNode->boost = MakeTermGroup(meta);
+            boostNode->boost_weight = 100.0f;
+            node = boostNode;
+        }
+        return node;
     }
 
     std::shared_ptr<EvalNode> BuildImplicitExpression(
