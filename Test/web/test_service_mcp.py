@@ -159,16 +159,8 @@ class ShennongMcpTests(unittest.TestCase):
             found.append(result["results"][0]["title"])
         self.assertEqual(set(found), {"item-6", "item-7"})
         vector = [1.0] + [0.0] * 127
-        for offset in range(2):
-            status, result, _ = self.request("/v1/search", {"mode": "vector", "vector": vector,
-                "limit": 1, "offset": offset, "ef_search": offset + 2})
-            if status == 503:  # C++ shennong never builds the ANN graph for pure vector recall
-                self.assertEqual(result["error"]["code"], "vector_search_unavailable")
-                continue
-            self.assertEqual(status, 200, result)
-            self.assertEqual(result["returned"], 1)
-            self.assertEqual(result["has_more"], offset == 0)
-            self.assertIn(result["results"][0]["title"], {"item-6", "item-7"})
+        status, result, _ = self.request("/v1/search", {"mode": "vector", "vector": vector, "limit": 1})
+        self.assertEqual((status, result["error"]["code"]), (503, "vector_search_disabled"))
         memories = self.call("/memmcp", memory, "memory_search", {"query": "quartzshared", "limit": 1, "offset": 1})
         self.assertEqual(len(memories), 1)
         self.assertIn(memories[0]["key"], {"item-6", "item-7"})
@@ -256,15 +248,15 @@ class ShennongMcpTests(unittest.TestCase):
         status, document, _ = self.request(f'/v1/documents/{hit["document_id"]}')
         self.assertEqual(status, 200)
         self.assertEqual((document["content"], document["revision_id"]), (record["text"], "34"))
-        self.assertEqual(search("hybrid", query="telescope", vector=values)[0]["document_id"], hit["document_id"])
+        status, result, _ = self.request("/v1/search", {"mode": "hybrid", "query": "telescope", "vector": values})
+        self.assertEqual((status, result["error"]["code"]), (503, "vector_search_disabled"))
 
         session = self.connect("/memmcp")
         self.call("/memmcp", session, "memory_put", {"key": "saturn", "value": {"text": "Saturn observatory"}})
         self.assertEqual(search("text", query="observatory")[0]["kind"], "memory")
         self.assertEqual(search("text", query="telescope")[0]["document_id"], hit["document_id"])
-        self.assertEqual(search("hybrid", query="telescope", vector=values)[0]["document_id"], hit["document_id"])
         _, ready, _ = self.request("/v1/health/ready")
-        self.assertEqual(ready["documents"], 2)
+        self.assertEqual((ready["documents"], ready["vector_count"]), (2, 0))
 
         attachment_id = "1" * 32
         attachments = self.root / "wiki.idx.records" / "attachments" / attachment_id

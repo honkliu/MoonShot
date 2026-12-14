@@ -448,10 +448,6 @@ impl MemoryStore {
             self.original_slots += 1;
         }
         self.reconcile_index();
-        self.index
-            .as_mut()
-            .unwrap()
-            .VectorSearch(&[], 0, crate::VectorMetric::Cosine, 0);
         Ok(())
     }
 
@@ -632,7 +628,6 @@ impl MemoryStore {
             self.delta_documents = index
                 .GetDeltaContext()
                 .map_or(0, |delta| delta.DocumentCount());
-            index.VectorSearch(&[], 0, crate::VectorMetric::Cosine, 0);
             self.index = Some(index);
             Ok(())
         })();

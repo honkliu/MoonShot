@@ -206,6 +206,13 @@ impl SearchService {
             .as_str()
             .filter(|s| ["text", "vector", "hybrid"].contains(s))
             .ok_or_else(|| invalid("invalid_mode", "mode must be text, vector, or hybrid"))?;
+        if mode != "text" {
+            return Err(ApiError::new(
+                503,
+                "vector_search_disabled",
+                "vector and hybrid search are disabled",
+            ));
+        }
         let query = match body.get("query") {
             Some(query) => query
                 .as_str()
@@ -312,7 +319,7 @@ impl SearchService {
                     "vector must have a finite non-zero magnitude",
                 ));
             }
-            if dimension == 0 || ctx.VectorCount() == 0 {
+            if dimension == 0 || (mode == "vector" && ctx.VectorCount() == 0) {
                 return Err(ApiError::new(
                     503,
                     "vector_search_unavailable",

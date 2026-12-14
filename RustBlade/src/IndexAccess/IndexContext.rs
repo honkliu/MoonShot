@@ -1000,7 +1000,6 @@ impl IndexContext {
         if !self.m_SearchWorkers.is_empty() {
             return;
         }
-        self.BuildVectorRuntime();
         let runtime = SearchRuntime::from_context(self);
         let (lock, _) = &*self.m_SearchQueue;
         lock.lock().unwrap().stop = false;

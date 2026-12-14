@@ -536,6 +536,8 @@ static SearchRequest ParseSearchRequest(const json& body, size_t documentCount)
 
     SearchRequest request;
     request.Mode = ParseSearchMode(body);
+    if (request.Mode != SearchMode::Text)
+        throw ApiError(503, "vector_search_disabled", "vector and hybrid search are disabled");
     if (body.contains("query")) {
         if (!body["query"].is_string())
             throw ApiError(422, "invalid_query", "query must be a string");
