@@ -121,9 +121,14 @@ class ShennongMcpTests(unittest.TestCase):
         self.assertEqual(self.call("/mcp", "read_document", {"document_id": hit["document_id"], "source": hit["source"]}), original)
         self.assertEqual(self.request("/ui/")[0], 200)
         self.assertEqual(self.request("/ui/app.js")[0], 200)
+        page = {"url": "https://news.example/daily/page.html", "title": "Comet bulletin", "text": "orbit", "summary": "digest"}
+        self.call("/memmcp", "memory_put", {"key": "page:1", "value": page, "index": ["url", "title", "text", "summary"]})
+        _, result, _ = self.request("/v1/search", {"mode": "text", "query": "title:comet url:news.example anchor:digest"})
+        self.assertEqual([(hit["title"], hit["url"]) for hit in result["results"]], [(page["title"], page["url"])])
+        self.assertTrue(self.call("/memmcp", "memory_delete", {"key": "page:1"}))
         self.assertTrue(self.call("/memmcp", "memory_delete", {"key": "astronomy"}))
         self.assertEqual(self.call("/mcp", "index_info")["documents"], 0)
-        self.assertEqual(len(self.call("/memmcp", "memory_history")), 3)
+        self.assertEqual(len(self.call("/memmcp", "memory_history")), 5)
 
     def test_stateless_validation_auth_and_failure_shapes(self):
         self.assertEqual(self.request("/v1/health/ready", authorized=False)[0], 401)

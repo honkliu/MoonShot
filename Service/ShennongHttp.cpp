@@ -851,7 +851,16 @@ public:
             };
             if (hit.Path.starts_with("memory:")) {
                 const auto item = m_Memory.ResolveMemoryDocument(documentId);
-                if (!item.is_null()) { hit.Kind = "memory"; hit.Title = item.at("key").get<std::string>(); }
+                if (!item.is_null()) {
+                    const auto& value = item.at("value");
+                    hit.Kind = "memory";
+                    hit.Title = item.at("key").get<std::string>();
+                    if (value.is_object() && value.contains("title") && value.at("title").is_string()
+                        && !value.at("title").get_ref<const std::string&>().empty())
+                        hit.Title = value.at("title").get<std::string>();
+                    if (value.is_object() && value.contains("url") && value.at("url").is_string())
+                        hit.Url = value.at("url").get<std::string>();
+                }
             }
             if (hit.Path.starts_with(WIKI_LOCATOR_PREFIX)) {
                 try {

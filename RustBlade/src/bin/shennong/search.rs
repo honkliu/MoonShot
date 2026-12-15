@@ -427,7 +427,11 @@ impl SearchService {
             if path.starts_with("memory:") {
                 if let Some(item) = self.memory.resolve_memory_document(id) {
                     kind = Some("memory");
-                    title = item["key"].clone();
+                    title = match item["value"]["title"].as_str() {
+                        Some(text) if !text.is_empty() => json!(text),
+                        _ => item["key"].clone(),
+                    };
+                    url = json!(item["value"]["url"].as_str().and_then(optional));
                 }
             } else if path.starts_with("wiki:") {
                 kind = Some("wiki");
