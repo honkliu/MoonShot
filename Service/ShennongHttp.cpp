@@ -38,6 +38,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -798,6 +799,21 @@ public:
         }
 
         const std::string query = request.Mode == SearchMode::Vector ? "" : request.Query;
+        std::string text;
+        auto required = std::make_shared<AndNode>();
+        std::istringstream words(query);
+        for (std::string word; words >> word;) {
+            if (!word.starts_with("filter:")) { text += word + ' '; continue; }
+            for (const auto& token : context.GetTokenizer()->Tokenize(word.c_str() + 7))
+                required->children.push_back(std::make_shared<TermNode>(token + "M"));
+        }
+        std::unique_ptr<EvalTree> tree(context.GetCompiler()->Compile(text.c_str(), request.Streams.c_str(), nullptr, QueryCompileMode::WeakAndBigramBoostForDoc));
+        if (!required->children.empty()) {
+            if (tree->root) required->children.push_back(tree->root);
+            tree->root = required;
+        }
+        tree->vector_query = request.Vector;
+        std::unique_ptr<IndexSearchExecutor> executor(context.GetExecutor());
         const auto count = static_cast<size_t>(context.TotalDocumentCount());
         const auto needed = request.Offset + request.Limit + 1;
         size_t window = std::min(count, needed);
@@ -805,10 +821,9 @@ public:
         for (;;) {
             if (window > static_cast<size_t>(std::numeric_limits<int>::max()))
                 throw ApiError(422, "result_window_too_large", "requested result window is too large");
-            auto task = context.Enqueue(query.c_str(), request.Vector, request.Streams.c_str(),
-                                        static_cast<int>(window), QueryCompileMode::WeakAndBigramBoostForDoc,
-                                        request.Mode == SearchMode::Vector ? std::max(request.EfSearch, window) : request.EfSearch);
-            results = task.Wait();
+            tree->vector_ef_search = request.Mode == SearchMode::Vector ? std::max(request.EfSearch, window) : request.EfSearch;
+            results = executor->Execute(context.GetReader(tree.get()), static_cast<int>(window),
+                                        tree->HasTextQuery() && tree->HasVectorQuery() ? &tree->vector_query : nullptr);
             const auto returned = results.size();
             std::erase_if(results, [&](const auto& hit) {
                 return !m_Memory.IsActiveDocument(ReaderDocumentIDValue(hit.doc_id));

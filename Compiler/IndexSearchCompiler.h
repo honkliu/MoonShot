@@ -356,7 +356,7 @@ private:
             auto boostNode = std::make_shared<BoostNode>();
             boostNode->base = std::move(node);
             boostNode->boost = MakeTermGroup(meta);
-            boostNode->boost_weight = 100.0f;
+            boostNode->boost_weight = 150.0f;
             node = boostNode;
         }
         return node;

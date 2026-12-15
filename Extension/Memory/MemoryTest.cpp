@@ -201,6 +201,7 @@ void TestIncrementalRecovery() {
         doc.path = locator;
         doc.title = "pending";
         doc.body = item.at("value").dump();
+        doc.meta = "riverbrain";
         writer.AddDocument(doc);
         Require(writer.SaveIndex(PathText(delta).c_str()), "cannot create pending test delta");
     };

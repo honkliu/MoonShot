@@ -2,6 +2,8 @@ use crate::block_table::{
     IndexBlockTable, IndexFileHeader, INDEX_FILE_HEADER_SIZE, PATH_PREFIX_SIDECAR_BYTES,
 };
 use crate::index_serializer::IndexSerializer;
+use crate::eval_expression::{AndNode, EvalNode, QueryCompileMode, TermNode};
+use crate::tokenizer::Tokenizer;
 use crate::{index_reader::ReaderDocumentIDValue, Document, IndexContext};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -956,20 +958,32 @@ impl MemoryStore {
                     let first = self.memory_first();
                     let count = i32::try_from(self.physical_document_count())
                         .map_err(|_| "too many indexed documents")?;
-                    self.index
-                        .as_mut()
-                        .unwrap()
-                        .Enqueue(query, Vec::new(), "TB", count)
-                        .Wait()
+                    let index = self.index.as_mut().unwrap();
+                    let mut text = String::new();
+                    let mut required = vec![EvalNode::Term(TermNode::new("riverbrainM".into()))];
+                    for word in query.split_whitespace() {
+                        match word.strip_prefix("filter:") {
+                            Some(value) => required.extend(
+                                index.GetTokenizer().Tokenize(value).into_iter().map(|token| EvalNode::Term(TermNode::new(token + "M"))),
+                            ),
+                            None => {
+                                text.push_str(word);
+                                text.push(' ');
+                            }
+                        }
+                    }
+                    let mut tree =
+                        index.CompileWithMode(&text, "TB", QueryCompileMode::WeakAndBigramBoostForDoc);
+                    required.extend(tree.root.take());
+                    tree.root = (required.len() > 1).then(|| EvalNode::And(AndNode { children: required }));
+                    let mut reader = index.GetReader(tree);
+                    index
+                        .GetExecutor()
+                        .Execute(reader.as_mut(), count)
                         .into_iter()
                         .filter_map(|hit| {
                             self.indexed
-                                .get(
-                                    usize::try_from(
-                                        ReaderDocumentIDValue(hit.doc_id).checked_sub(first)?,
-                                    )
-                                    .ok()?,
-                                )
+                                .get(usize::try_from(ReaderDocumentIDValue(hit.doc_id) - first).ok()?)
                                 .and_then(Option::as_ref)
                                 .map(|id| (id.clone(), Some(f64::from(hit.score))))
                         })

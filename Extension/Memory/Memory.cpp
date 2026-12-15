@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -693,9 +694,22 @@ struct MemoryStore::Impl {
                 FlushPending();
                 if (activeSlots.empty()) return Json::array();
                 if (index->TotalDocumentCount() > INT_MAX) throw std::runtime_error("too many indexed documents");
-                for (const auto& hit : index->Enqueue(query.c_str(), {}, "TB", static_cast<int>(index->TotalDocumentCount())).Wait()) {
+                std::string text;
+                auto required = std::make_shared<AndNode>();
+                required->children.push_back(std::make_shared<TermNode>("riverbrainM"));
+                std::istringstream words(query);
+                for (std::string word; words >> word;) {
+                    if (!word.starts_with("filter:")) { text += word + ' '; continue; }
+                    for (const auto& token : index->GetTokenizer()->Tokenize(word.c_str() + 7))
+                        required->children.push_back(std::make_shared<TermNode>(token + "M"));
+                }
+                std::unique_ptr<EvalTree> tree(index->Compile(text.c_str(), "TB", QueryCompileMode::WeakAndBigramBoostForDoc));
+                if (tree->root) required->children.push_back(tree->root);
+                tree->root = required->children.size() > 1 ? required : nullptr;
+                std::unique_ptr<IndexSearchExecutor> executor(index->GetExecutor());
+                for (const auto& hit : executor->Execute(index->GetReader(tree.get()), static_cast<int>(index->TotalDocumentCount()))) {
                     const auto docId = ReaderDocumentIDValue(hit.doc_id);
-                    if (docId >= memoryFirstDocument && IsActiveDocument(docId)) candidates.emplace_back(*indexed[docId - memoryFirstDocument], hit.score);
+                    if (IsActiveDocument(docId)) candidates.emplace_back(*indexed[docId - memoryFirstDocument], hit.score);
                 }
                 std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
             }

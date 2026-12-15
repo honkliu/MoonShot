@@ -79,6 +79,7 @@ fn incremental_reopen_and_delta_recovery() {
                 path: locator.clone(),
                 title: "pending".into(),
                 body: item["value"].to_string(),
+                meta: "riverbrain".into(),
                 ..Default::default()
             },
             true,

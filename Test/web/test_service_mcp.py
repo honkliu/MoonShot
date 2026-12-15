@@ -176,6 +176,19 @@ class ShennongMcpTests(unittest.TestCase):
         self.assertGreater(boosted[0]["score"], search("zephyr")[0]["score"])
         self.assertEqual({hit["title"] for hit in search("meta:riverbrain")}, {"alpha", "beta"})
 
+    def test_filter_requires_meta(self):
+        memory = self.connect("/memmcp")
+        self.call("/memmcp", memory, "memory_put", {"key": "alpha", "value": {"text": "zephyr"}})
+        self.call("/memmcp", memory, "memory_put", {"key": "beta", "value": {"text": "quasar"}})
+        search = lambda query: [hit["title"] for hit in self.request("/v1/search", {"mode": "text", "query": query})[1]["results"]]
+        recall = lambda query: [item["key"] for item in self.call("/memmcp", memory, "memory_search", {"query": query})]
+        self.assertEqual(search("zephyr filter:riverbrain"), ["alpha"])
+        self.assertEqual(search("zephyr filter:nosuchtag"), [])
+        self.assertEqual(set(search("filter:riverbrain")), {"alpha", "beta"})
+        self.assertEqual(recall("zephyr filter:riverbrain"), ["alpha"])
+        self.assertEqual(recall("zephyr filter:nosuchtag"), [])
+        self.assertEqual(set(recall("filter:riverbrain")), {"alpha", "beta"})
+
     def test_memory_put_uploads_pdf_attachments(self):
         import base64
         memory = self.connect("/memmcp")
@@ -309,6 +322,9 @@ class ShennongMcpTests(unittest.TestCase):
         self.call("/memmcp", session, "memory_put", {"key": "saturn", "value": {"text": "Saturn observatory"}})
         self.assertEqual(search("text", query="observatory")[0]["kind"], "memory")
         self.assertEqual(search("text", query="telescope")[0]["document_id"], hit["document_id"])
+        self.assertEqual(search("text", query="telescope filter:riverbrain"), [])
+        self.assertEqual([found["title"] for found in search("text", query="observatory filter:riverbrain")], ["saturn"])
+        self.assertEqual(self.call("/memmcp", session, "memory_search", {"query": "telescope"}), [])
         _, ready, _ = self.request("/v1/health/ready")
         self.assertEqual((ready["documents"], ready["vector_count"]), (2, 0))
 

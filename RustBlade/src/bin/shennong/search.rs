@@ -1,4 +1,6 @@
 use super::{request_id, ApiError, ApiResult};
+use rustblade::eval_expression::{AndNode, EvalNode, TermNode};
+use rustblade::tokenizer::Tokenizer;
 use rustblade::{index_reader::ReaderDocumentIDValue, memory::MemoryStore, QueryCompileMode};
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -365,6 +367,28 @@ impl SearchService {
         }
         let count = self.memory.physical_document_count() as usize;
         let mut window = count.min(needed);
+        let ctx = self.memory.context().map_err(ApiError::internal)?;
+        let mut text = String::new();
+        let mut required = Vec::new();
+        for word in (if mode == "vector" { "" } else { query }).split_whitespace() {
+            match word.strip_prefix("filter:") {
+                Some(value) => required.extend(
+                    ctx.GetTokenizer().Tokenize(value).into_iter().map(|token| EvalNode::Term(TermNode::new(token + "M"))),
+                ),
+                None => {
+                    text.push_str(word);
+                    text.push(' ');
+                }
+            }
+        }
+        let mut tree = ctx
+            .GetCompiler()
+            .CompileWithMode(&text, &streams, QueryCompileMode::WeakAndBigramBoostForDoc);
+        if !required.is_empty() {
+            required.extend(tree.root.take());
+            tree.root = Some(EvalNode::And(AndNode { children: required }));
+        }
+        tree.vector_query = vector;
         let hits = loop {
             let top = i32::try_from(window).map_err(|_| {
                 invalid(
@@ -372,19 +396,13 @@ impl SearchService {
                     "requested result window is too large",
                 )
             })?;
-            let mut hits = self
-                .memory
-                .context()
-                .map_err(ApiError::internal)?
-                .EnqueueWithMode(
-                    if mode == "vector" { "" } else { query },
-                    vector.clone(),
-                    &streams,
-                    top,
-                    QueryCompileMode::WeakAndBigramBoostForDoc,
-                    if mode == "vector" { ef.max(window) } else { ef },
-                )
-                .Wait();
+            tree.vector_ef_search = if mode == "vector" { ef.max(window) } else { ef };
+            let vector_query = (tree.HasTextQuery() && tree.HasVectorQuery()).then(|| tree.vector_query.clone());
+            let ctx = self.memory.context().map_err(ApiError::internal)?;
+            let mut reader = ctx.GetReader(tree.clone());
+            let mut hits = ctx
+                .GetExecutor()
+                .ExecuteWithVector(reader.as_mut(), top, vector_query.as_deref());
             let returned = hits.len();
             hits.retain(|hit| {
                 self.memory

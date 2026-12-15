@@ -266,7 +266,7 @@ fn tool(
 
 fn search_tools() -> Vec<Value> {
     vec![
-        tool("search","Search this index using text, vector, or hybrid retrieval. Read originals with read_document using the returned document_id and source.",json!({
+        tool("search","Search this index using text, vector, or hybrid retrieval. Read originals with read_document using the returned document_id and source. Text query syntax: words (most should match), OR, -word or NOT word to exclude, title:/body:/url:/anchor:/meta: to pick a field, meta:riverbrain to boost memory records, filter:riverbrain to return only memory records, -meta:riverbrain to exclude them.",json!({
             "mode":{"type":"string","enum":["text","vector","hybrid"],"default":"text"},"query":{"type":"string"},
             "vector":{"type":"array","minItems":1,"items":{"type":"number"}},
             "fields":{"type":"array","minItems":1,"items":{"type":"string","enum":["anchor","url","title","body","meta"]}},
@@ -294,7 +294,7 @@ fn memory_tools() -> Vec<Value> {
                     "properties":{"name":text,"data":text},"required":["name","data"],"additionalProperties":false}}})),&["key","value"],false),
         tool("memory_get","Get a keyed record, optionally at a historical revision.",
             scope(json!({"key":text,"revision":{"type":"integer","minimum":1}})),&["key"],true),
-        tool("memory_search","Search records in a namespace. Omit query to list recent records. Returns original source locators.",
+        tool("memory_search","Search records in a namespace. Omit query to list recent records. Returns original source locators. The query uses the search syntax and only matches memory records; filter:X additionally requires the meta tag X.",
             scope(json!({"query":{"type":"string"},"filter":{"type":"object"},"limit":number,"offset":number})),&[],true),
         tool("memory_read","Read an original record revision using its packed source locator.",
             scope(json!({"locator":text})),&["locator"],true),

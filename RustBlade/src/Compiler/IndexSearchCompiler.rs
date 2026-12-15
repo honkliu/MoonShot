@@ -373,7 +373,7 @@ fn build_weak_and_bigram_boost_expression(
         node = EvalNode::Boost(BoostNode {
             base: Box::new(node),
             boost: Box::new(make_term_group(&meta.term, &meta.streams, 1)),
-            boost_weight: 100.0,
+            boost_weight: 150.0,
         });
     }
     Some(node)
