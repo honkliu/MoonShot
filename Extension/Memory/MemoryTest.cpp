@@ -338,6 +338,22 @@ void TestDeltaMergeRecoveryAndCompaction() {
         Require(Search(store, "betatwo").size() == 1 && Search(store, "betaone").empty(), "reopened compacted index is wrong");
     }
 }
+
+void TestFieldStreams() {
+    Workspace workspace;
+    MemoryStore store(workspace.path);
+    store.Execute({{"op", "put"}, {"namespace", {"one"}}, {"key", "page:1"},
+        {"value", {{"url", "https://urlzircon.example/a"}, {"title", "titlezircon"}, {"text", "textzircon"}, {"summary", "summaryzircon"}}},
+        {"index", {"url", "title", "text", "summary"}}});
+    Put(store, "keyzircon", "notezircon");
+    Require(Search(store, "textzircon").size() == 1, "page record was not indexed");
+    auto hits = [&](const char* query, const char* streams) { return store.Context().Enqueue(query, {}, streams, 2).Wait().size(); };
+    Require(hits("urlzircon.example", "U") == 1 && hits("urlzircon.example", "B") == 0, "url field is not in the URL stream");
+    Require(hits("titlezircon", "T") == 1 && hits("titlezircon", "B") == 0, "title field is not in the title stream");
+    Require(hits("summaryzircon", "A") == 1 && hits("summaryzircon", "B") == 0, "summary field is not in the anchor stream");
+    Require(hits("textzircon", "B") == 1 && hits("textzircon", "T") == 0, "text field is not in the body stream");
+    Require(hits("keyzircon", "T") == 1 && hits("page", "T") == 0, "title fallback to the key is wrong");
+}
 }
 
 int main() {
@@ -347,6 +363,7 @@ int main() {
         TestIncrementalRecovery();
         TestTombstonesAndBatching();
         TestDeltaMergeRecoveryAndCompaction();
+        TestFieldStreams();
         std::cout << "MemoryStore library tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -792,35 +792,44 @@ impl MemoryStore {
     }
 
     fn memory_document(&self, id: &Identity, item: &Value, doc_id: u64) -> Document {
-        let mut text = Vec::new();
+        let mut doc = Document {
+            doc_id,
+            path: self.locator(item),
+            meta: "riverbrain".into(),
+            ..Default::default()
+        };
         if let Some(paths) = item.get("index").and_then(Value::as_array) {
             for path in paths {
-                let path = path.as_str().unwrap().replace('[', ".").replace(']', "");
+                let name = path.as_str().unwrap();
+                let field = match name {
+                    "url" => &mut doc.url,
+                    "title" => &mut doc.title,
+                    "summary" => &mut doc.anchor,
+                    _ => &mut doc.body,
+                };
+                let selection = name.replace('[', ".").replace(']', "");
+                let mut text = Vec::new();
                 selected_text(
                     &item["value"],
-                    &if path == "$" {
+                    &if selection == "$" {
                         vec![]
                     } else {
-                        path.split('.').collect()
+                        selection.split('.').collect()
                     },
                     &mut text,
                 );
+                for part in text {
+                    field.push_str(&part);
+                    field.push('\n');
+                }
             }
         } else {
-            text.push(item["value"].to_string());
+            doc.body = item["value"].to_string();
         }
-        Document {
-            doc_id,
-            path: self.locator(item),
-            title: id.1.clone(),
-            meta: "riverbrain".into(),
-            body: if item["index"].is_array() && !text.is_empty() {
-                text.join("\n") + "\n"
-            } else {
-                text.join("\n")
-            },
-            ..Default::default()
+        if doc.title.is_empty() {
+            doc.title = id.1.clone();
         }
+        doc
     }
 
     fn history(&self, request: &Value) -> Result<Value> {

@@ -436,14 +436,18 @@ struct MemoryStore::Impl {
         Document doc;
         doc.doc_id = docId;
         doc.path = Locator(item);
-        doc.title = id.second;
         doc.meta = "riverbrain";
         const auto paths = item.value("index", Json(nullptr));
         if (paths.is_array()) {
-            std::vector<std::string> text;
-            for (const auto& path : paths) SelectedText(item.at("value"), path.get<std::string>(), text);
-            for (const auto& part : text) doc.body += part + "\n";
+            for (const auto& path : paths) {
+                const auto& name = path.get_ref<const std::string&>();
+                auto& field = name == "url" ? doc.url : name == "title" ? doc.title : name == "summary" ? doc.anchor : doc.body;
+                std::vector<std::string> text;
+                SelectedText(item.at("value"), name, text);
+                for (const auto& part : text) field += part + "\n";
+            }
         } else doc.body = item.at("value").dump();
+        if (doc.title.empty()) doc.title = id.second;
         return doc;
     }
 

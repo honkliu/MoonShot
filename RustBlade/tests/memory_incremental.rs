@@ -233,3 +233,29 @@ fn updates_and_deletes_keep_postings_and_batch_new_revisions() {
         assert_eq!(store.physical_document_count(), 5);
     }
 }
+
+#[test]
+fn indexed_fields_fill_their_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = MemoryStore::open(dir.path()).unwrap();
+    store
+        .execute(&json!({"op":"put", "namespace":["one"], "key":"page:1",
+        "value":{"url":"https://urlzircon.example/a", "title":"titlezircon", "text":"textzircon", "summary":"summaryzircon"},
+        "index":["url", "title", "text", "summary"]}))
+        .unwrap();
+    put(&mut store, "keyzircon", "notezircon");
+    assert_eq!(search(&mut store, "textzircon").as_array().unwrap().len(), 1);
+    let mut hits = |query: &str, streams: &str| {
+        store
+            .context()
+            .unwrap()
+            .Enqueue(query, Vec::new(), streams, 2)
+            .Wait()
+            .len()
+    };
+    assert_eq!((hits("urlzircon.example", "U"), hits("urlzircon.example", "B")), (1, 0));
+    assert_eq!((hits("titlezircon", "T"), hits("titlezircon", "B")), (1, 0));
+    assert_eq!((hits("summaryzircon", "A"), hits("summaryzircon", "B")), (1, 0));
+    assert_eq!((hits("textzircon", "B"), hits("textzircon", "T")), (1, 0));
+    assert_eq!((hits("keyzircon", "T"), hits("page", "T")), (1, 0));
+}
