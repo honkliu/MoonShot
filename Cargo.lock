@@ -778,7 +778,6 @@ name = "rustblade"
 version = "0.2.0"
 dependencies = [
  "brotli",
- "getrandom 0.4.2",
  "icu_segmenter",
  "js-sys",
  "libc",

@@ -94,10 +94,11 @@ port. There are no separate ordinary-index and memory modes:
 | `/mcp` | `search`, `read_document`, `index_info` |
 | `/memmcp` | `memory_put`, `memory_get`, `memory_search`, `memory_read`, `memory_history`, `memory_delete`, `memory_info` |
 
-Each client initializes an MCP session, sends `notifications/initialized`, then
-uses `tools/list` and `tools/call`. JSON responses include text and typed
-`structuredContent.result`. Sessions are endpoint-specific; deleting a session
-does not stop the process. Server-initiated SSE is not supported (GET returns 405).
+Both endpoints are stateless: Shennong issues no `Mcp-Session-Id`, so every POST
+stands alone and keeps working across server restarts. Clients may still send
+`initialize` and `notifications/initialized`; `tools/list` and `tools/call` work
+without them. JSON responses include text and typed `structuredContent.result`.
+Server-initiated SSE and session deletion are not supported (GET and DELETE return 405).
 Search MCP accepts the REST search fields, with `mode` defaulting to `text`.
 Pass the search hit's `source` together with `document_id` to `read_document` to
 open the correct original even after later memory writes. The REST document route

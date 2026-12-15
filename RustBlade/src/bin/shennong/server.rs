@@ -432,8 +432,8 @@ impl Options {
 
 struct State {
     service: Mutex<SearchService>,
-    search_mcp: Mutex<mcp::Endpoint>,
-    memory_mcp: Mutex<mcp::Endpoint>,
+    search_mcp: mcp::Endpoint,
+    memory_mcp: mcp::Endpoint,
     ui: Option<PathBuf>,
     token: String,
 }
@@ -538,8 +538,6 @@ impl State {
                     &self.search_mcp
                 };
                 endpoint
-                    .lock()
-                    .unwrap()
                     .handle(req, &body, |name, mut args| {
                         let mut service = self.service.lock().unwrap();
                         if memory {
@@ -763,8 +761,8 @@ pub(super) fn run() -> Result<()> {
             bge: (options.bge_host, options.bge_port),
             memory,
         }),
-        search_mcp: Mutex::new(mcp::Endpoint::new(false)),
-        memory_mcp: Mutex::new(mcp::Endpoint::new(true)),
+        search_mcp: mcp::Endpoint::new(false),
+        memory_mcp: mcp::Endpoint::new(true),
         ui,
         token: options.token.clone(),
     });

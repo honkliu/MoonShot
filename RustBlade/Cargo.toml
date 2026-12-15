@@ -23,7 +23,6 @@ unicode-normalization = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mimalloc             = { version = "0.1", default-features = false }
-getrandom            = "0.4"
 tiny_http            = "0.12"
 brotli               = "8"
 ureq                 = { version = "3", default-features = false }

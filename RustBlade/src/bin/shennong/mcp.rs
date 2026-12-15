@@ -1,18 +1,10 @@
 use super::{header, Reply};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
 use tiny_http::{Method, Request};
 
+// Stateless streamable HTTP MCP: no Mcp-Session-Id, every POST stands alone.
 pub(super) struct Endpoint {
     tools: Vec<Value>,
-    sessions: HashMap<String, Session>,
-}
-
-struct Session {
-    initialized: bool,
-    protocol: String,
-    last_used: Instant,
 }
 
 fn error(status: u16, id: &Value, code: i32, message: impl Into<String>) -> Reply {
@@ -30,125 +22,65 @@ impl Endpoint {
             } else {
                 search_tools()
             },
-            sessions: HashMap::new(),
         }
     }
 
     pub fn handle(
-        &mut self,
+        &self,
         req: &Request,
         body: &[u8],
         call: impl FnOnce(&str, Value) -> Result<Value, String>,
     ) -> Reply {
         let method = req.method();
-        let mut id = &Value::Null;
-        let mut rpc = "";
-        let empty = json!({});
-        let mut params = &empty;
-        if !matches!(method, Method::Post | Method::Get | Method::Delete) {
+        if matches!(method, Method::Get | Method::Delete) {
+            return Reply::api_error(super::ApiError::new(
+                405,
+                "method_not_allowed",
+                "method not allowed",
+            ))
+            .with("Allow", "POST");
+        }
+        if *method != Method::Post {
             return Reply::not_found();
         }
-        let now = Instant::now();
-        self.sessions
-            .retain(|_, value| now.duration_since(value.last_used) <= Duration::from_secs(1800));
-        let body_json: Value;
-        if *method == Method::Post {
-            if !header(req, "Content-Type").starts_with("application/json") {
-                return error(415, id, -32600, "Content-Type must be application/json");
-            }
-            body_json = match serde_json::from_slice(body) {
-                Ok(body) => body,
-                Err(_) => return error(400, id, -32700, "Parse error"),
-            };
-            let has_id = body_json.get("id").is_some();
-            let body_id = &body_json["id"];
-            if body_json["jsonrpc"] != "2.0"
-                || !body_json["method"].is_string()
-                || (has_id && !body_id.is_string() && !body_id.is_i64() && !body_id.is_u64())
-            {
-                return error(400, id, -32600, "Invalid Request");
-            }
-            id = body_id;
-            rpc = body_json["method"].as_str().unwrap();
-            params = body_json.get("params").unwrap_or(&empty);
-            if !params.is_object() {
-                return error(200, id, -32602, "params must be an object");
-            }
-            if rpc == "initialize" {
-                if !has_id
-                    || !params["protocolVersion"].is_string()
-                    || !params["capabilities"].is_object()
-                    || !params["clientInfo"].is_object()
-                {
-                    return error(200, id, -32602, "Invalid initialize parameters");
-                }
-                if self.sessions.len() >= 1024 {
-                    return error(503, id, -32000, "Too many MCP sessions");
-                }
-                let protocol = match params["protocolVersion"].as_str().unwrap() {
-                    version @ ("2025-06-18" | "2025-11-25") => version,
-                    _ => "2025-03-26",
-                };
-                let mut bytes = [0u8; 32];
-                if getrandom::fill(&mut bytes).is_err() {
-                    return Reply::internal();
-                }
-                let session_id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                self.sessions.insert(
-                    session_id.clone(),
-                    Session {
-                        initialized: false,
-                        protocol: protocol.into(),
-                        last_used: now,
-                    },
-                );
-                return Reply::mcp(200,json!({"jsonrpc":"2.0","id":id,"result":{
-                    "protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"shennong","version":"1.0"}
-                }})).with("Mcp-Session-Id", session_id);
-            }
+        let empty = json!({});
+        if !header(req, "Content-Type").starts_with("application/json") {
+            return error(415, &Value::Null, -32600, "Content-Type must be application/json");
         }
-        let session_id = header(req, "Mcp-Session-Id");
-        let Some(session) = self.sessions.get_mut(session_id) else {
-            return error(
-                if session_id.is_empty() { 400 } else { 404 },
-                &Value::Null,
-                -32000,
-                "MCP session is missing or expired; initialize again",
-            );
+        let body_json: Value = match serde_json::from_slice(body) {
+            Ok(body) => body,
+            Err(_) => return error(400, &Value::Null, -32700, "Parse error"),
         };
-        let protocol = header(req, "MCP-Protocol-Version");
-        if (!protocol.is_empty() && protocol != session.protocol)
-            || (*method == Method::Post
-                && rpc != "notifications/initialized"
-                && !session.initialized)
+        let has_id = body_json.get("id").is_some();
+        let id = &body_json["id"];
+        if body_json["jsonrpc"] != "2.0"
+            || !body_json["method"].is_string()
+            || (has_id && !id.is_string() && !id.is_i64() && !id.is_u64())
         {
-            return error(
-                400,
-                &Value::Null,
-                -32600,
-                "MCP session is not initialized or protocol version does not match",
-            );
+            return error(400, &Value::Null, -32600, "Invalid Request");
         }
-        session.last_used = now;
-        match method {
-            Method::Get => {
-                return Reply::api_error(super::ApiError::new(
-                    405,
-                    "method_not_allowed",
-                    "method not allowed",
-                ))
-                .with("Allow", "POST, DELETE")
-            }
-            Method::Delete => {
-                self.sessions.remove(session_id);
-                return Reply::empty(204);
-            }
-            _ => {}
+        let rpc = body_json["method"].as_str().unwrap();
+        let params = body_json.get("params").unwrap_or(&empty);
+        if !params.is_object() {
+            return error(200, id, -32602, "params must be an object");
         }
-        if id.is_null() {
-            if rpc == "notifications/initialized" {
-                session.initialized = true;
+        if rpc == "initialize" {
+            if !has_id
+                || !params["protocolVersion"].is_string()
+                || !params["capabilities"].is_object()
+                || !params["clientInfo"].is_object()
+            {
+                return error(200, id, -32602, "Invalid initialize parameters");
             }
+            let protocol = match params["protocolVersion"].as_str().unwrap() {
+                version @ ("2025-06-18" | "2025-11-25") => version,
+                _ => "2025-03-26",
+            };
+            return Reply::mcp(200,json!({"jsonrpc":"2.0","id":id,"result":{
+                "protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"shennong","version":"1.0"}
+            }}));
+        }
+        if !has_id {
             return Reply::empty(202);
         }
         let result = match rpc {

@@ -1,7 +1,6 @@
 #include "McpEndpoint.h"
 
 #include <algorithm>
-#include <random>
 
 namespace moonshot::service {
 namespace {
@@ -18,16 +17,9 @@ void Error(httplib::Response& response, int status, const Json& id,
                             {"error", {{"code", code}, {"message", message}}}});
 }
 
-std::string SessionId() {
-    std::random_device random;
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    for (size_t i = 0; i < 32; ++i) {
-        const auto value = random();
-        result += hex[value & 15];
-        result += hex[(value >> 4) & 15];
-    }
-    return result;
+void MethodNotAllowed(const httplib::Request&, httplib::Response& response) {
+    response.status = 405;
+    response.set_header("Allow", "POST");
 }
 
 bool HasType(const Json& value, const std::string& type) {
@@ -70,41 +62,8 @@ bool Validate(const Json& value, const Json& schema) {
 McpEndpoint::McpEndpoint(httplib::Server& server, std::string path, Json tools, Call call)
     : m_Tools(std::move(tools)), m_Call(std::move(call)) {
     server.Post(path, [this](const auto& request, auto& response) { Post(request, response); });
-    server.Get(path, [this](const auto& request, auto& response) {
-        if (!ValidateSession(request, response, false)) return;
-        response.status = 405;
-        response.set_header("Allow", "POST, DELETE");
-    });
-    server.Delete(path, [this](const auto& request, auto& response) {
-        if (!ValidateSession(request, response, false)) return;
-        std::lock_guard guard(m_Mutex);
-        m_Sessions.erase(request.get_header_value("Mcp-Session-Id"));
-        response.status = 204;
-    });
-}
-
-bool McpEndpoint::ValidateSession(const httplib::Request& request, httplib::Response& response,
-                                  bool initialized) {
-    std::lock_guard guard(m_Mutex);
-    const auto now = std::chrono::steady_clock::now();
-    for (auto it = m_Sessions.begin(); it != m_Sessions.end();) {
-        if (now - it->second.LastUsed > std::chrono::minutes(30)) it = m_Sessions.erase(it);
-        else ++it;
-    }
-    const auto id = request.get_header_value("Mcp-Session-Id");
-    const auto found = m_Sessions.find(id);
-    if (found == m_Sessions.end()) {
-        Error(response, id.empty() ? 400 : 404, nullptr, -32000, "MCP session is missing or expired; initialize again");
-        return false;
-    }
-    const auto protocol = request.get_header_value("MCP-Protocol-Version");
-    if ((!protocol.empty() && protocol != found->second.Protocol)
-        || (initialized && !found->second.Initialized)) {
-        Error(response, 400, nullptr, -32600, "MCP session is not initialized or protocol version does not match");
-        return false;
-    }
-    found->second.LastUsed = now;
-    return true;
+    server.Get(path, MethodNotAllowed);
+    server.Delete(path, MethodNotAllowed);
 }
 
 void McpEndpoint::Post(const httplib::Request& request, httplib::Response& response) {
@@ -131,31 +90,12 @@ void McpEndpoint::Post(const httplib::Request& request, httplib::Response& respo
         }
         const auto requested = params.at("protocolVersion").get<std::string>();
         const std::string protocol = requested == "2025-06-18" || requested == "2025-11-25" ? requested : "2025-03-26";
-        const auto session = SessionId();
-        {
-            // Expired sessions are evicted before enforcing the bounded session table.
-            std::lock_guard guard(m_Mutex);
-            const auto now = std::chrono::steady_clock::now();
-            std::erase_if(m_Sessions, [&](const auto& entry) { return now - entry.second.LastUsed > std::chrono::minutes(30); });
-            if (m_Sessions.size() >= 1024) { Error(response, 503, id, -32000, "Too many MCP sessions"); return; }
-            m_Sessions.emplace(session, Session{false, protocol, now});
-        }
-        response.set_header("Mcp-Session-Id", session);
         Reply(response, 200, {{"jsonrpc", "2.0"}, {"id", id}, {"result", {
             {"protocolVersion", protocol}, {"capabilities", {{"tools", Json::object()}}},
             {"serverInfo", {{"name", "shennong"}, {"version", "1.0"}}}}}});
         return;
     }
-    if (!ValidateSession(request, response, method != "notifications/initialized")) return;
-    if (!body.contains("id")) {
-        if (method == "notifications/initialized") {
-            std::lock_guard guard(m_Mutex);
-            const auto found = m_Sessions.find(request.get_header_value("Mcp-Session-Id"));
-            if (found != m_Sessions.end()) found->second.Initialized = true;
-        }
-        response.status = 202;
-        return;
-    }
+    if (!body.contains("id")) { response.status = 202; return; }
     Json result;
     if (method == "ping") result = Json::object();
     else if (method == "tools/list") result = {{"tools", m_Tools}};

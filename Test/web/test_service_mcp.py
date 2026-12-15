@@ -56,12 +56,10 @@ class ShennongMcpTests(unittest.TestCase):
         self.log.close()
         self.temp.cleanup()
 
-    def request(self, path, body=None, session=None, method=None, authorized=True, headers=None):
+    def request(self, path, body=None, method=None, authorized=True, headers=None):
         values = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
         if authorized:
             values["Authorization"] = "Bearer " + self.token
-        if session:
-            values["Mcp-Session-Id"] = session
         values.update(headers or {})
         request = urllib.request.Request(self.url + path,
             data=None if body is None else json.dumps(body).encode(), headers=values, method=method)
@@ -84,18 +82,17 @@ class ShennongMcpTests(unittest.TestCase):
                 "clientInfo": {"name": "regression", "version": "1"}}})
         self.assertEqual(status, 200)
         self.assertEqual(reply["result"]["protocolVersion"], "2025-03-26")
-        session = headers["Mcp-Session-Id"]
-        self.assertEqual(self.request(path, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session)[0], 202)
-        return session
+        self.assertNotIn("Mcp-Session-Id", headers)
+        self.assertEqual(self.request(path, {"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
 
-    def rpc(self, path, session, method, params=None):
+    def rpc(self, path, method, params=None):
         status, reply, _ = self.request(path, {
-            "jsonrpc": "2.0", "id": "request", "method": method, "params": params or {}}, session)
+            "jsonrpc": "2.0", "id": "request", "method": method, "params": params or {}})
         self.assertEqual(status, 200)
         return reply
 
-    def call(self, path, session, name, args=None):
-        reply = self.rpc(path, session, "tools/call", {"name": name, "arguments": args or {}})
+    def call(self, path, name, args=None):
+        reply = self.rpc(path, "tools/call", {"name": name, "arguments": args or {}})
         self.assertNotIn("error", reply, reply)
         self.assertFalse(reply["result"].get("isError"), reply)
         value = reply["result"]["structuredContent"]["result"]
@@ -103,53 +100,54 @@ class ShennongMcpTests(unittest.TestCase):
         return value
 
     def test_separate_registries_same_index_and_originals(self):
-        search, memory = self.connect("/mcp"), self.connect("/memmcp")
-        tools = self.rpc("/mcp", search, "tools/list")["result"]["tools"]
+        self.connect("/mcp")
+        self.connect("/memmcp")
+        tools = self.rpc("/mcp", "tools/list")["result"]["tools"]
         self.assertEqual({tool["name"] for tool in tools}, {"search", "read_document", "index_info"})
         self.assertTrue(all(tool["annotations"]["readOnlyHint"] for tool in tools))
-        memory_tools = self.rpc("/memmcp", memory, "tools/list")["result"]["tools"]
+        memory_tools = self.rpc("/memmcp", "tools/list")["result"]["tools"]
         self.assertEqual(len(memory_tools), 7)
-        self.assertEqual(self.call("/mcp", search, "index_info")["documents"], 0)
-        self.assertEqual(self.call("/mcp", search, "search", {"query": "telescope"})["results"], [])
-        first = self.call("/memmcp", memory, "memory_put", {"key": "astronomy", "value": {"text": "Jupiter telescope"}})
+        self.assertEqual(self.call("/mcp", "index_info")["documents"], 0)
+        self.assertEqual(self.call("/mcp", "search", {"query": "telescope"})["results"], [])
+        first = self.call("/memmcp", "memory_put", {"key": "astronomy", "value": {"text": "Jupiter telescope"}})
         status, result, _ = self.request("/v1/search", {"mode": "text", "query": "telescope"})
         self.assertEqual(status, 200, result)
         hit = result["results"][0]
         self.assertEqual(hit["kind"], "memory")
-        original = self.call("/mcp", search, "read_document", {"document_id": hit["document_id"], "source": hit["source"]})
+        original = self.call("/mcp", "read_document", {"document_id": hit["document_id"], "source": hit["source"]})
         self.assertEqual(json.loads(original["content"])["value"], first["value"])
-        self.call("/memmcp", memory, "memory_put", {"key": "astronomy", "value": {"text": "Saturn observatory"}})
-        self.assertEqual(self.call("/mcp", search, "search", {"query": "telescope"})["results"], [])
-        self.assertEqual(self.call("/mcp", search, "read_document", {"document_id": hit["document_id"], "source": hit["source"]}), original)
+        self.call("/memmcp", "memory_put", {"key": "astronomy", "value": {"text": "Saturn observatory"}})
+        self.assertEqual(self.call("/mcp", "search", {"query": "telescope"})["results"], [])
+        self.assertEqual(self.call("/mcp", "read_document", {"document_id": hit["document_id"], "source": hit["source"]}), original)
         self.assertEqual(self.request("/ui/")[0], 200)
         self.assertEqual(self.request("/ui/app.js")[0], 200)
-        self.assertTrue(self.call("/memmcp", memory, "memory_delete", {"key": "astronomy"}))
-        self.assertEqual(self.call("/mcp", search, "index_info")["documents"], 0)
-        self.assertEqual(len(self.call("/memmcp", memory, "memory_history")), 3)
+        self.assertTrue(self.call("/memmcp", "memory_delete", {"key": "astronomy"}))
+        self.assertEqual(self.call("/mcp", "index_info")["documents"], 0)
+        self.assertEqual(len(self.call("/memmcp", "memory_history")), 3)
 
-    def test_sessions_validation_auth_and_failure_shapes(self):
+    def test_stateless_validation_auth_and_failure_shapes(self):
         self.assertEqual(self.request("/v1/health/ready", authorized=False)[0], 401)
         self.assertEqual(self.request("/v1/health/ready", headers={"Origin": "https://untrusted.invalid"})[0], 403)
-        session = self.connect("/mcp")
-        self.assertEqual(self.request("/memmcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)[0], 404)
-        reply = self.rpc("/mcp", session, "tools/call", {"name": "memory_put", "arguments": {}})
+        self.assertEqual(len(self.rpc("/memmcp", "tools/list")["result"]["tools"]), 7)
+        reply = self.rpc("/mcp", "tools/call", {"name": "memory_put", "arguments": {}})
         self.assertEqual(reply["error"]["code"], -32602)
-        reply = self.rpc("/mcp", session, "tools/call", {"name": "search", "arguments": {"query": 123}})
+        reply = self.rpc("/mcp", "tools/call", {"name": "search", "arguments": {"query": 123}})
         self.assertEqual(reply["error"]["code"], -32602)
-        reply = self.rpc("/mcp", session, "tools/call", {"name": "read_document", "arguments": {"document_id": "999"}})
+        reply = self.rpc("/mcp", "tools/call", {"name": "read_document", "arguments": {"document_id": "999"}})
         self.assertTrue(reply["result"]["isError"])
-        self.assertEqual(self.request("/mcp", session=session)[0], 405)
-        self.assertEqual(self.request("/mcp", session=session, method="DELETE")[0], 204)
-        self.assertEqual(self.request("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)[0], 404)
+        self.assertEqual(self.request("/mcp")[0], 405)
+        self.assertEqual(self.request("/mcp", method="DELETE")[0], 405)
+        self.assertEqual(self.request("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                                      headers={"Mcp-Session-Id": "unknown"})[0], 200)
         self.assertEqual(self.request("/v1/health/ready")[0], 200)
 
     def test_tombstones_are_filtered_before_pagination(self):
-        memory = self.connect("/memmcp")
+        self.connect("/memmcp")
         for i in range(8):
-            self.call("/memmcp", memory, "memory_put", {"key": f"item-{i}", "value": {"text": "quartzshared"}})
+            self.call("/memmcp", "memory_put", {"key": f"item-{i}", "value": {"text": "quartzshared"}})
         self.assertEqual(self.request("/v1/search", {"mode": "text", "query": "quartzshared", "limit": 20})[1]["returned"], 8)
         for i in range(6):
-            self.call("/memmcp", memory, "memory_delete", {"key": f"item-{i}"})
+            self.call("/memmcp", "memory_delete", {"key": f"item-{i}"})
         found = []
         for offset in range(2):
             status, result, _ = self.request("/v1/search", {"mode": "text", "query": "quartzshared", "limit": 1, "offset": offset})
@@ -161,14 +159,14 @@ class ShennongMcpTests(unittest.TestCase):
         vector = [1.0] + [0.0] * 127
         status, result, _ = self.request("/v1/search", {"mode": "vector", "vector": vector, "limit": 1})
         self.assertEqual((status, result["error"]["code"]), (503, "vector_search_disabled"))
-        memories = self.call("/memmcp", memory, "memory_search", {"query": "quartzshared", "limit": 1, "offset": 1})
+        memories = self.call("/memmcp", "memory_search", {"query": "quartzshared", "limit": 1, "offset": 1})
         self.assertEqual(len(memories), 1)
         self.assertIn(memories[0]["key"], {"item-6", "item-7"})
 
     def test_meta_riverbrain_boosts_without_recall(self):
-        memory = self.connect("/memmcp")
-        self.call("/memmcp", memory, "memory_put", {"key": "alpha", "value": {"text": "zephyr"}})
-        self.call("/memmcp", memory, "memory_put", {"key": "beta", "value": {"text": "quasar"}})
+        self.connect("/memmcp")
+        self.call("/memmcp", "memory_put", {"key": "alpha", "value": {"text": "zephyr"}})
+        self.call("/memmcp", "memory_put", {"key": "beta", "value": {"text": "quasar"}})
         search = lambda query: self.request("/v1/search", {"mode": "text", "query": query})[1]["results"]
         self.assertEqual(search("nebulon meta:riverbrain"), [])
         boosted = search("zephyr meta:riverbrain")
@@ -177,11 +175,11 @@ class ShennongMcpTests(unittest.TestCase):
         self.assertEqual({hit["title"] for hit in search("meta:riverbrain")}, {"alpha", "beta"})
 
     def test_filter_requires_meta(self):
-        memory = self.connect("/memmcp")
-        self.call("/memmcp", memory, "memory_put", {"key": "alpha", "value": {"text": "zephyr"}})
-        self.call("/memmcp", memory, "memory_put", {"key": "beta", "value": {"text": "quasar"}})
+        self.connect("/memmcp")
+        self.call("/memmcp", "memory_put", {"key": "alpha", "value": {"text": "zephyr"}})
+        self.call("/memmcp", "memory_put", {"key": "beta", "value": {"text": "quasar"}})
         search = lambda query: [hit["title"] for hit in self.request("/v1/search", {"mode": "text", "query": query})[1]["results"]]
-        recall = lambda query: [item["key"] for item in self.call("/memmcp", memory, "memory_search", {"query": query})]
+        recall = lambda query: [item["key"] for item in self.call("/memmcp", "memory_search", {"query": query})]
         self.assertEqual(search("zephyr filter:riverbrain"), ["alpha"])
         self.assertEqual(search("zephyr filter:nosuchtag"), [])
         self.assertEqual(set(search("filter:riverbrain")), {"alpha", "beta"})
@@ -191,22 +189,22 @@ class ShennongMcpTests(unittest.TestCase):
 
     def test_memory_put_uploads_pdf_attachments(self):
         import base64
-        memory = self.connect("/memmcp")
+        self.connect("/memmcp")
         folder = self.root / "documents.idx.records" / "attachments"
         pdf = b"%PDF-1.4\n" + bytes(range(256)) * 4096 + b"\n%%EOF\n"
         data = base64.b64encode(pdf).decode()
         attachment_id = "0123456789abcdef0123456789abcdef"
         link = f"/v1/memory/attachments/{attachment_id}/part-01.pdf"
-        self.call("/memmcp", memory, "memory_put", {
+        self.call("/memmcp", "memory_put", {
             "key": "page:pdf", "value": {"text": "pdf page", "pdf": link},
             "attachment_id": attachment_id, "attachments": [{"name": "part-01.pdf", "data": data}]})
-        self.assertEqual(self.call("/memmcp", memory, "memory_get", {"key": "page:pdf"})["value"],
+        self.assertEqual(self.call("/memmcp", "memory_get", {"key": "page:pdf"})["value"],
                          {"text": "pdf page", "pdf": link})
         status, body, headers = self.request(link)
         self.assertEqual((status, body, headers["Content-Type"]), (200, pdf, "application/pdf"))
 
         def rejected(args, message):
-            reply = self.rpc("/memmcp", memory, "tools/call", {"name": "memory_put", "arguments": {
+            reply = self.rpc("/memmcp", "tools/call", {"name": "memory_put", "arguments": {
                 "key": "page:bad", "value": {"text": "bad"}, **args}})
             self.assertTrue(reply["result"]["isError"], reply)
             self.assertIn(message, reply["result"]["content"][0]["text"])
@@ -245,11 +243,6 @@ class ShennongMcpTests(unittest.TestCase):
         expected_error = {"code": "not_found", "message": "endpoint not found"}
         status, body, _ = self.request("/v1/documents/999")
         self.assertEqual((status, body["error"]), (404, expected_error))
-        for path in ("/mcp", "/memmcp"):
-            session = self.connect(path)
-            self.assertEqual(self.request(path, method="DELETE", session=session)[0], 204)
-            status, body, _ = self.request(path, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, session)
-            self.assertEqual((status, body["error"]), (404, expected_error))
 
     def test_standard_sdk_streamable_http(self):
         from mcp import ClientSession
@@ -277,13 +270,13 @@ class ShennongMcpTests(unittest.TestCase):
         self.process.terminate()
         self.process.wait(timeout=15)
         self.start_service(owned=True)
-        session = self.connect("/memmcp")
-        self.call("/memmcp", session, "memory_put", {"key": "owner-lifetime", "value": {"text": "retained"}})
+        self.connect("/memmcp")
+        self.call("/memmcp", "memory_put", {"key": "owner-lifetime", "value": {"text": "retained"}})
         self.process.stdin.close()
         self.assertEqual(self.process.wait(timeout=15), 0)
         self.start_service()
-        session = self.connect("/memmcp")
-        self.assertEqual(self.call("/memmcp", session, "memory_get", {"key": "owner-lifetime"})["value"], {"text": "retained"})
+        self.connect("/memmcp")
+        self.assertEqual(self.call("/memmcp", "memory_get", {"key": "owner-lifetime"})["value"], {"text": "retained"})
 
     @unittest.skipUnless(os.environ.get("SHENNONG_MOON_EXECUTABLE"), "requires C++ moon to build a WikiExtractor fixture")
     def test_imported_wiki_vectors_memory_and_attachment(self):
@@ -318,13 +311,13 @@ class ShennongMcpTests(unittest.TestCase):
         status, result, _ = self.request("/v1/search", {"mode": "hybrid", "query": "telescope", "vector": values})
         self.assertEqual((status, result["error"]["code"]), (503, "vector_search_disabled"))
 
-        session = self.connect("/memmcp")
-        self.call("/memmcp", session, "memory_put", {"key": "saturn", "value": {"text": "Saturn observatory"}})
+        self.connect("/memmcp")
+        self.call("/memmcp", "memory_put", {"key": "saturn", "value": {"text": "Saturn observatory"}})
         self.assertEqual(search("text", query="observatory")[0]["kind"], "memory")
         self.assertEqual(search("text", query="telescope")[0]["document_id"], hit["document_id"])
         self.assertEqual(search("text", query="telescope filter:riverbrain"), [])
         self.assertEqual([found["title"] for found in search("text", query="observatory filter:riverbrain")], ["saturn"])
-        self.assertEqual(self.call("/memmcp", session, "memory_search", {"query": "telescope"}), [])
+        self.assertEqual(self.call("/memmcp", "memory_search", {"query": "telescope"}), [])
         _, ready, _ = self.request("/v1/health/ready")
         self.assertEqual((ready["documents"], ready["vector_count"]), (2, 0))
 
